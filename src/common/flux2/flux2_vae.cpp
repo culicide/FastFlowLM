@@ -1,0 +1,318 @@
+/*!
+ * Copyright (c) 2026 Xcsi.
+ * \file flux2_vae.cpp
+ * \brief FLUX.2 VAE decoder implementation (fp32 CPU, AVX-512 GEMM path).
+ */
+#include "flux2_vae.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <functional>
+#include <fstream>
+#include <limits>
+#include <stdexcept>
+#include <thread>
+
+#include <nlohmann/json.hpp>
+
+#if defined(__AVX512F__)
+#include <immintrin.h>
+#endif
+
+namespace flm::flux2 {
+namespace {
+
+/// Run fn(i) for i in [0, n) on hardware threads (chunked, no OpenMP dependency).
+void parallel_for(int n, const std::function<void(int)>& fn) {
+    unsigned hw = std::thread::hardware_concurrency();
+    if (hw <= 1 || n <= 1) {
+        for (int i = 0; i < n; ++i) fn(i);
+        return;
+    }
+    const int nt = static_cast<int>(std::min<unsigned>(hw, static_cast<unsigned>(n)));
+    std::vector<std::thread> threads;
+    threads.reserve(nt);
+    for (int t = 0; t < nt; ++t) {
+        threads.emplace_back([&, t] {
+            for (int i = t; i < n; i += nt) fn(i);
+        });
+    }
+    for (auto& th : threads) th.join();
+}
+
+constexpr int kMBlock = 256;  // im2col rows per block: 256*K*4 B stays L2-friendly
+
+#if defined(__AVX512F__)
+inline float dot_avx512(const float* __restrict a, const float* __restrict b, int K) {
+    __m512 acc0 = _mm512_setzero_ps(), acc1 = _mm512_setzero_ps();
+    int i = 0;
+    for (; i + 32 <= K; i += 32) {
+        acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i), _mm512_loadu_ps(b + i), acc0);
+        acc1 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i + 16), _mm512_loadu_ps(b + i + 16), acc1);
+    }
+    for (; i + 16 <= K; i += 16) acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i), _mm512_loadu_ps(b + i), acc0);
+    float acc = _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
+    for (; i < K; ++i) acc += a[i] * b[i];
+    return acc;
+}
+#define FLM_DOT dot_avx512
+#else
+inline float dot_portable(const float* __restrict a, const float* __restrict b, int K) {
+    float acc = 0.f;
+    for (int i = 0; i < K; ++i) acc += a[i] * b[i];
+    return acc;
+}
+#define FLM_DOT dot_portable
+#endif
+
+void silu_inplace(float* data, size_t n) {
+    parallel_for(static_cast<int>((n + 8191) / 8192), [&](int blk) {
+        const size_t lo = static_cast<size_t>(blk) * 8192, hi = std::min(n, lo + 8192);
+        for (size_t i = lo; i < hi; ++i) data[i] = data[i] / (1.f + std::exp(-data[i]));
+    });
+}
+
+/// GroupNorm over C channels (groups g), spatial size HW, affine.
+/// eps=1e-6: the FLUX.2 VAE passes resnet_eps=1e-6 to every GroupNorm
+/// (resnets, mid attention group_norm, conv_norm_out) — verified against diffusers.
+void groupnorm(float* x, int C, int64_t HW, int g, const float* w, const float* b, float eps = 1e-6f) {
+    const int cpg = C / g;
+    parallel_for(g, [&](int gi) {
+        const float* wp = w + gi * cpg;
+        const float* bp = b + gi * cpg;
+        double sum = 0.0, sq = 0.0;
+        const int64_t n = static_cast<int64_t>(cpg) * HW;
+        float* base = x + static_cast<int64_t>(gi) * cpg * HW;
+        for (int64_t i = 0; i < n; ++i) { sum += base[i]; sq += static_cast<double>(base[i]) * base[i]; }
+        const float mean = static_cast<float>(sum / n);
+        const float var = static_cast<float>(sq / n - static_cast<double>(mean) * mean);
+        const float inv = 1.f / std::sqrt(var + eps);
+        for (int c = 0; c < cpg; ++c) {
+            const float scale = inv * wp[c];
+            const float shift = bp[c] - mean * scale;
+            float* row = base + static_cast<int64_t>(c) * HW;
+            for (int64_t i = 0; i < HW; ++i) row[i] = row[i] * scale + shift;
+        }
+    });
+}
+
+/// y[i] = a[i] + b[i]
+void add_into(float* y, const float* a, const float* b, size_t n) {
+    parallel_for(static_cast<int>((n + 8191) / 8192), [&](int blk) {
+        const size_t lo = static_cast<size_t>(blk) * 8192, hi = std::min(n, lo + 8192);
+        for (size_t i = lo; i < hi; ++i) y[i] = a[i] + b[i];
+    });
+}
+
+/// Nearest-neighbor 2x upsample of a [C,H,W] plane.
+void upsample_nearest_2x(const float* x, float* y, int C, int H, int W) {
+    const int H2 = 2 * H, W2 = 2 * W;
+    parallel_for(C, [&](int c) {
+        const float* sx = x + static_cast<int64_t>(c) * H * W;
+        float* sy = y + static_cast<int64_t>(c) * H2 * W2;
+        for (int h = 0; h < H; ++h)
+            for (int w = 0; w < W; ++w) {
+                const float v = sx[static_cast<int64_t>(h) * W + w];
+                float* d = sy + static_cast<int64_t>(2 * h) * W2 + 2 * w;
+                d[0] = d[1] = d[W2] = d[W2 + 1] = v;
+            }
+    });
+}
+
+/// Conv2d stride 1 pad `pad`, kernel k x k, via im2col + gemm_at with M blocking.
+/// x: [Ci,H,W], w: [Co,Ci,k,k] (row-major = B[Co][Ci*k*k]), b: [Co], y: [Co,H,W].
+void conv2d(float* y, const float* x, const float* w, const float* bias,
+            int Ci, int Co, int H, int W, int k, int pad) {
+    const int K = Ci * k * k;
+    const int M = H * W;
+    const int blocks = (M + kMBlock - 1) / kMBlock;
+    parallel_for(blocks, [&](int b) {
+        const int m0 = b * kMBlock, m1 = std::min(M, m0 + kMBlock), Mb = m1 - m0;
+        std::vector<float> A(static_cast<size_t>(Mb) * K);
+        std::vector<float> Cblk(static_cast<size_t>(Mb) * Co);
+        // im2col: A[m][ci][kh][kw] = x[ci][h+kh-pad][w+kw-pad]
+        for (int m = 0; m < Mb; ++m) {
+            const int h = (m0 + m) / W, cw = (m0 + m) % W;
+            float* dst = A.data() + static_cast<size_t>(m) * K;
+            for (int ci = 0; ci < Ci; ++ci) {
+                const float* plane = x + static_cast<int64_t>(ci) * H * W;
+                for (int kh = 0; kh < k; ++kh) {
+                    const int sh = h + kh - pad;
+                    for (int kw = 0; kw < k; ++kw) {
+                        const int sw = cw + kw - pad;
+                        const float v = (sh >= 0 && sh < H && sw >= 0 && sw < W)
+                                            ? plane[static_cast<int64_t>(sh) * W + sw] : 0.f;
+                        dst[(static_cast<int64_t>(ci) * k + kh) * k + kw] = v;
+                    }
+                }
+            }
+        }
+        gemm_at(Cblk.data(), Mb, Co, K, A.data(), w, bias);
+        for (int m = 0; m < Mb; ++m)
+            for (int co = 0; co < Co; ++co)
+                y[static_cast<int64_t>(co) * H * W + m0 + m] = Cblk[static_cast<size_t>(m) * Co + co];
+    });
+}
+
+/// ResnetBlock2D: y = (shortcut(x) or x) + conv2(SiLU(GN2(conv1(SiLU(GN1(x)))))).
+/// x has Ci channels, y has Co channels (separate buffers; Ci==Co iff no shortcut).
+void resnet_block(WeightSet& w, const std::string& p, const float* x, float* y,
+                  int Ci, int Co, int H, int W) {
+    const int64_t HW = static_cast<int64_t>(H) * W;
+    std::vector<float> h(x, x + static_cast<size_t>(Ci) * HW);
+    groupnorm(h.data(), Ci, HW, 32, w.ptr(p + ".norm1.weight"), w.ptr(p + ".norm1.bias"));
+    silu_inplace(h.data(), h.size());
+    std::vector<float> out(static_cast<size_t>(Co) * HW);
+    conv2d(out.data(), h.data(), w.ptr(p + ".conv1.weight"), w.ptr(p + ".conv1.bias"), Ci, Co, H, W, 3, 1);
+    groupnorm(out.data(), Co, HW, 32, w.ptr(p + ".norm2.weight"), w.ptr(p + ".norm2.bias"));
+    silu_inplace(out.data(), out.size());
+    std::vector<float> out2(static_cast<size_t>(Co) * HW);
+    conv2d(out2.data(), out.data(), w.ptr(p + ".conv2.weight"), w.ptr(p + ".conv2.bias"), Co, Co, H, W, 3, 1);
+    if (w.has(p + ".conv_shortcut.weight")) {
+        std::vector<float> sc(static_cast<size_t>(Co) * HW);
+        conv2d(sc.data(), x, w.ptr(p + ".conv_shortcut.weight"), w.ptr(p + ".conv_shortcut.bias"),
+               Ci, Co, H, W, 1, 0);
+        add_into(y, sc.data(), out2.data(), static_cast<size_t>(Co) * HW);
+    } else {
+        add_into(y, x, out2.data(), static_cast<size_t>(Co) * HW);
+    }
+}
+
+/// VAE mid attention: GN(32, eps 1e-6) -> q,k,v Linear(512) -> SINGLE head of 512
+/// (UNetMidBlock2D passes attention_head_dim=block_out_channels[-1]) -> softmax
+/// (scale 1/sqrt(512), fp32) -> to_out, residual. x is [C][HW] CHW, updated in place.
+void mid_attention(WeightSet& w, float* x, int C, int HW) {
+    const std::string p = "decoder.mid_block.attentions.0";
+    std::vector<float> xn(x, x + static_cast<size_t>(C) * HW);
+    groupnorm(xn.data(), C, HW, 32, w.ptr(p + ".group_norm.weight"), w.ptr(p + ".group_norm.bias"));
+    // x is [C][HW]; GEMM wants rows=tokens: build token-major [HW][C]
+    std::vector<float> tok(static_cast<size_t>(HW) * C);
+    for (int c = 0; c < C; ++c)
+        for (int t = 0; t < HW; ++t) tok[static_cast<size_t>(t) * C + c] = xn[static_cast<int64_t>(c) * HW + t];
+    std::vector<float> q(static_cast<size_t>(HW) * C), k(static_cast<size_t>(HW) * C),
+        v(static_cast<size_t>(HW) * C);
+    gemm_at(q.data(), HW, C, C, tok.data(), w.ptr(p + ".to_q.weight"), w.ptr(p + ".to_q.bias"));
+    gemm_at(k.data(), HW, C, C, tok.data(), w.ptr(p + ".to_k.weight"), w.ptr(p + ".to_k.bias"));
+    gemm_at(v.data(), HW, C, C, tok.data(), w.ptr(p + ".to_v.weight"), w.ptr(p + ".to_v.bias"));
+    const float scale = 1.0f / std::sqrt(static_cast<float>(C));
+    std::vector<float> attn(static_cast<size_t>(HW) * HW);
+    std::vector<float> v_t(static_cast<size_t>(C) * HW);  // [C][HW] = v^T
+    for (int t = 0; t < HW; ++t)
+        for (int c = 0; c < C; ++c) v_t[static_cast<size_t>(c) * HW + t] = v[static_cast<size_t>(t) * C + c];
+    gemm_at(attn.data(), HW, HW, C, q.data(), k.data());  // scores [HW][HW]
+    for (int t = 0; t < HW; ++t) {
+        float* row = attn.data() + static_cast<size_t>(t) * HW;
+        float mx = -std::numeric_limits<float>::infinity();
+        for (int j = 0; j < HW; ++j) mx = std::max(mx, row[j]);
+        double sum = 0.0;
+        for (int j = 0; j < HW; ++j) { row[j] = std::exp((row[j] - mx) * scale); sum += row[j]; }
+        const float inv = static_cast<float>(1.0 / sum);
+        for (int j = 0; j < HW; ++j) row[j] *= inv;
+    }
+    std::vector<float> ao(static_cast<size_t>(HW) * C);
+    gemm_at(ao.data(), HW, C, HW, attn.data(), v_t.data());  // attn @ v
+    std::vector<float> proj(static_cast<size_t>(HW) * C);
+    gemm_at(proj.data(), HW, C, C, ao.data(), w.ptr(p + ".to_out.0.weight"), w.ptr(p + ".to_out.0.bias"));
+    // proj [HW][C] -> CHW, residual add onto x
+    parallel_for(C, [&](int c) {
+        float* dst = x + static_cast<int64_t>(c) * HW;
+        for (int t = 0; t < HW; ++t) dst[t] += proj[static_cast<size_t>(t) * C + c];
+    });
+}
+
+}  // namespace
+
+void gemm_at(float* C, int M, int N, int K, const float* A, const float* B, const float* bias) {
+    const int rows = std::max(1, (M + kMBlock - 1) / kMBlock);
+    parallel_for(rows, [&](int b) {
+        const int m0 = b * kMBlock, m1 = std::min(M, m0 + kMBlock);
+        for (int m = m0; m < m1; ++m) {
+            const float* arow = A + static_cast<size_t>(m) * K;
+            float* crow = C + static_cast<size_t>(m) * N;
+            for (int n = 0; n < N; ++n)
+                crow[n] = (bias ? bias[n] : 0.f) + FLM_DOT(arow, B + static_cast<size_t>(n) * K, K);
+        }
+    });
+}
+
+void WeightSet::load(const std::string& dir) {
+    std::ifstream mf(dir + "/manifest.json");
+    if (!mf) throw std::runtime_error("WeightSet: missing " + dir + "/manifest.json");
+    const nlohmann::json manifest = nlohmann::json::parse(mf);
+    if (manifest.at("dtype").get<std::string>() != "f32")
+        throw std::runtime_error("WeightSet: manifest dtype must be f32 for the VAE");
+    std::ifstream wf(dir + "/weights.bin", std::ios::binary);
+    if (!wf) throw std::runtime_error("WeightSet: missing " + dir + "/weights.bin");
+    for (const auto& [name, info] : manifest.at("tensors").items()) {
+        WeightTensor t;
+        t.shape = info.at("shape").get<std::vector<int64_t>>();
+        int64_t numel = 1;
+        for (auto s : t.shape) numel *= s;
+        t.data.resize(numel);
+        wf.seekg(info.at("offset").get<int64_t>() * 4);
+        wf.read(reinterpret_cast<char*>(t.data.data()), numel * 4);
+        if (!wf) throw std::runtime_error("WeightSet: short read for " + name);
+        weights_.emplace(name, std::move(t));
+    }
+}
+
+void VaeDecoder::load(const std::string& weight_dir) { w_.load(weight_dir); }
+
+void VaeDecoder::to_image_01(std::vector<float>& rgb_pm1) {
+    for (float& v : rgb_pm1) v = std::clamp(v * 0.5f + 0.5f, 0.f, 1.f);
+}
+
+void VaeDecoder::decode(const float* z, int lat_h, int lat_w, std::vector<float>& out) {
+    // post_quant_conv: 1x1 conv 32->32
+    std::vector<float> x(static_cast<size_t>(32) * lat_h * lat_w);
+    conv2d(x.data(), z, w_.ptr("post_quant_conv.weight"), w_.ptr("post_quant_conv.bias"),
+           32, 32, lat_h, lat_w, 1, 0);
+    // conv_in: 3x3 32->512
+    std::vector<float> y(static_cast<size_t>(512) * lat_h * lat_w);
+    conv2d(y.data(), x.data(), w_.ptr("decoder.conv_in.weight"), w_.ptr("decoder.conv_in.bias"),
+           32, 512, lat_h, lat_w, 3, 1);
+    x.swap(y);
+    int C = 512, H = lat_h, W = lat_w;
+    // mid block: resnet, attention, resnet (ping-pong buffers)
+    std::vector<float> buf(static_cast<size_t>(C) * H * W);
+    resnet_block(w_, "decoder.mid_block.resnets.0", x.data(), buf.data(), C, C, H, W);
+    x.swap(buf);
+    mid_attention(w_, x.data(), C, H * W);
+    resnet_block(w_, "decoder.mid_block.resnets.1", x.data(), buf.data(), C, C, H, W);
+    x.swap(buf);
+    // up blocks: [in, out, upsample] per block (matches the converted weight shapes)
+    struct UpCfg { int in, out; bool upsample; };
+    const UpCfg cfgs[4] = {{512, 512, true}, {512, 512, true}, {512, 256, true}, {256, 128, false}};
+    for (int b = 0; b < 4; ++b) {
+        const auto& cfg = cfgs[b];
+        const std::string p = "decoder.up_blocks." + std::to_string(b);
+        int Ci = cfg.in;
+        for (int r = 0; r < 3; ++r) {
+            std::vector<float> out_r(static_cast<size_t>(cfg.out) * H * W);
+            resnet_block(w_, p + ".resnets." + std::to_string(r), x.data(), out_r.data(), Ci, cfg.out, H, W);
+            x.swap(out_r);
+            Ci = cfg.out;
+        }
+        if (cfg.upsample) {
+            const int H2 = 2 * H, W2 = 2 * W;
+            std::vector<float> up(static_cast<size_t>(Ci) * H2 * W2);
+            upsample_nearest_2x(x.data(), up.data(), Ci, H, W);
+            std::vector<float> y2(static_cast<size_t>(Ci) * H2 * W2);
+            conv2d(y2.data(), up.data(), w_.ptr(p + ".upsamplers.0.conv.weight"),
+                   w_.ptr(p + ".upsamplers.0.conv.bias"), Ci, Ci, H2, W2, 3, 1);
+            x.swap(y2);
+            H = H2; W = W2;
+        }
+        C = cfg.out;
+    }
+    // norm_out -> SiLU -> conv_out 128->3
+    groupnorm(x.data(), C, static_cast<int64_t>(H) * W, 32,
+              w_.ptr("decoder.conv_norm_out.weight"), w_.ptr("decoder.conv_norm_out.bias"));
+    silu_inplace(x.data(), x.size());
+    out.assign(static_cast<size_t>(3) * H * W, 0.f);
+    conv2d(out.data(), x.data(), w_.ptr("decoder.conv_out.weight"), w_.ptr("decoder.conv_out.bias"),
+           C, 3, H, W, 3, 1);
+}
+
+}  // namespace flm::flux2
