@@ -187,6 +187,10 @@ def main() -> None:
     import diffusers
     import transformers
 
+    # No autograd anywhere: without this the DiT/VAE forwards build graphs
+    # (slower, and needless RAM on a 16 GB model).
+    torch.set_grad_enabled(False)
+
     outdir = Path(args.out)
     outdir.mkdir(parents=True, exist_ok=True)
     layers = tuple(int(x) for x in args.layers.split(","))
@@ -278,7 +282,11 @@ def main() -> None:
     latents_post_bn = unpatchify_latents(latents_post_bn)
     assert tuple(latents_post_bn.shape) == (1, 32, lat_h, lat_w), latents_post_bn.shape
 
-    image = pipe.vae.decode(latents_post_bn, return_dict=False)[0]
+    # VAE decode in fp32: vae/config.json ships "force_upcast": true (the 0.37-era
+    # reference decoded in fp32) and bf16 conv2d on CPU is pathologically slow.
+    # latents_post_bn itself stays bf16, exactly as the bf16 pipeline computes it.
+    pipe.vae.to(torch.float32)
+    image = pipe.vae.decode(latents_post_bn.to(torch.float32), return_dict=False)[0]
     image_pt = pipe.image_processor.postprocess(image, output_type="pt")  # [1,3,H,W] in [0,1]
     ref_png = outdir / f"ref_{size}.png"
     pipe.image_processor.postprocess(image, output_type="pil")[0].save(ref_png)
@@ -320,6 +328,7 @@ def main() -> None:
         "guidance": None,
         "is_distilled": True,
         "cfg": False,
+        "vae_decode_dtype": "f32 (force_upcast semantics; latents_post_bn is bf16)",
         "env": {
             "python": platform.python_version(),
             "torch": torch.__version__,
