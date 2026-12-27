@@ -1,0 +1,309 @@
+{
+  "model": "black-forest-labs/FLUX.2-klein-4B",
+  "prompt": "a red fox in the snow",
+  "seed": 42,
+  "size": 512,
+  "steps": 4,
+  "text_encoder_layers": [
+    9,
+    18,
+    27
+  ],
+  "text_seq_len": 512,
+  "image_seq_len": 1024,
+  "latent_hw": [
+    64,
+    64
+  ],
+  "packed_channels": 128,
+  "mu": 2.0306897079499455,
+  "timesteps": [
+    1000.0,
+    958.0853881835938,
+    883.9818725585938,
+    717.49658203125
+  ],
+  "sigmas": [
+    1.0,
+    0.9580853581428528,
+    0.8839818835258484,
+    0.7174965739250183,
+    0.0
+  ],
+  "sigmas_input": [
+    1.0,
+    0.75,
+    0.5,
+    0.25
+  ],
+  "scheduler": "FlowMatchEulerDiscreteScheduler(use_dynamic_shifting=True)",
+  "guidance": null,
+  "is_distilled": true,
+  "cfg": false,
+  "vae_decode_dtype": "f32 (force_upcast semantics; latents_post_bn is bf16)",
+  "env": {
+    "python": "3.12.10",
+    "torch": "2.16.0",
+    "diffusers": "0.43.0",
+    "transformers": "5.27.1",
+    "platform": "macOS-27.2.1-arm64-arm-64bit"
+  },
+  "ref_png": "ref_512.png",
+  "ref_png_sha256": "89af70edf03c830cfab7dc3b039c8164a2c0f51cd2c6253c93e60176dfee8ff6",
+  "elapsed_s": 317.5,
+  "tensors": {
+    "dit_out_step1": {
+      "file": "dit_out_step1.bin",
+      "shape": [
+        1,
+        1024,
+        128
+      ],
+      "dtype": "bf16",
+      "bytes": 262144
+    },
+    "noise_pred_step1": {
+      "file": "noise_pred_step1.bin",
+      "shape": [
+        1,
+        1024,
+        128
+      ],
+      "dtype": "bf16",
+      "bytes": 262144
+    },
+    "latents_step1": {
+      "file": "latents_step1.bin",
+      "shape": [
+        1,
+        1024,
+        128
+      ],
+      "dtype": "bf16",
+      "bytes": 262144
+    },
+    "dit_out_step2": {
+      "file": "dit_out_step2.bin",
+      "shape": [
+        1,
+        1024,
+        128
+      ],
+      "dtype": "bf16",
+      "bytes": 262144
+    },
+    "noise_pred_step2": {
+      "file": "noise_pred_step2.bin",
+      "shape": [
+        1,
+        1024,
+        128
+      ],
+      "dtype": "bf16",
+      "bytes": 262144
+    },
+    "latents_step2": {
+      "file": "latents_step2.bin",
+      "shape": [
+        1,
+        1024,
+        128
+      ],
+      "dtype": "bf16",
+      "bytes": 262144
+    },
+    "dit_out_step3": {
+      "file": "dit_out_step3.bin",
+      "shape": [
+        1,
+        1024,
+        128
+      ],
+      "dtype": "bf16",
+      "bytes": 262144
+    },
+    "noise_pred_step3": {
+      "file": "noise_pred_step3.bin",
+      "shape": [
+        1,
+        1024,
+        128
+      ],
+      "dtype": "bf16",
+      "bytes": 262144
+    },
+    "latents_step3": {
+      "file": "latents_step3.bin",
+      "shape": [
+        1,
+        1024,
+        128
+      ],
+      "dtype": "bf16",
+      "bytes": 262144
+    },
+    "dit_out_step4": {
+      "file": "dit_out_step4.bin",
+      "shape": [
+        1,
+        1024,
+        128
+      ],
+      "dtype": "bf16",
+      "bytes": 262144
+    },
+    "noise_pred_step4": {
+      "file": "noise_pred_step4.bin",
+      "shape": [
+        1,
+        1024,
+        128
+      ],
+      "dtype": "bf16",
+      "bytes": 262144
+    },
+    "latents_step4": {
+      "file": "latents_step4.bin",
+      "shape": [
+        1,
+        1024,
+        128
+      ],
+      "dtype": "bf16",
+      "bytes": 262144
+    },
+    "input_ids": {
+      "file": "input_ids.bin",
+      "shape": [
+        1,
+        512
+      ],
+      "dtype": "i64",
+      "bytes": 4096
+    },
+    "attention_mask": {
+      "file": "attention_mask.bin",
+      "shape": [
+        1,
+        512
+      ],
+      "dtype": "i64",
+      "bytes": 4096
+    },
+    "prompt_embeds": {
+      "file": "prompt_embeds.bin",
+      "shape": [
+        1,
+        512,
+        7680
+      ],
+      "dtype": "bf16",
+      "bytes": 7864320
+    },
+    "txt_ids": {
+      "file": "txt_ids.bin",
+      "shape": [
+        1,
+        512,
+        4
+      ],
+      "dtype": "i64",
+      "bytes": 16384
+    },
+    "img_ids": {
+      "file": "img_ids.bin",
+      "shape": [
+        1,
+        1024,
+        4
+      ],
+      "dtype": "i64",
+      "bytes": 32768
+    },
+    "latents_init_raw": {
+      "file": "latents_init_raw.bin",
+      "shape": [
+        1,
+        128,
+        32,
+        32
+      ],
+      "dtype": "bf16",
+      "bytes": 262144
+    },
+    "latents_final_packed": {
+      "file": "latents_final_packed.bin",
+      "shape": [
+        1,
+        1024,
+        128
+      ],
+      "dtype": "bf16",
+      "bytes": 262144
+    },
+    "timesteps": {
+      "file": "timesteps.bin",
+      "shape": [
+        4
+      ],
+      "dtype": "f32",
+      "bytes": 16
+    },
+    "sigmas": {
+      "file": "sigmas.bin",
+      "shape": [
+        5
+      ],
+      "dtype": "f32",
+      "bytes": 20
+    },
+    "latents_post_bn": {
+      "file": "latents_post_bn.bin",
+      "shape": [
+        1,
+        32,
+        64,
+        64
+      ],
+      "dtype": "bf16",
+      "bytes": 262144
+    },
+    "image_pt": {
+      "file": "image_pt.bin",
+      "shape": [
+        1,
+        3,
+        512,
+        512
+      ],
+      "dtype": "f32",
+      "bytes": 3145728
+    },
+    "vae_bn_mean": {
+      "file": "vae_bn_mean.bin",
+      "shape": [
+        128
+      ],
+      "dtype": "f32",
+      "bytes": 512
+    },
+    "vae_bn_std": {
+      "file": "vae_bn_std.bin",
+      "shape": [
+        128
+      ],
+      "dtype": "f32",
+      "bytes": 512
+    },
+    "latents_init_packed": {
+      "file": "latents_init_packed.bin",
+      "shape": [
+        1,
+        1024,
+        128
+      ],
+      "dtype": "bf16",
+      "bytes": 262144
+    }
+  }
+}
