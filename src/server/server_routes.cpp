@@ -262,6 +262,22 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
                     [&] { return cancellation_token && cancellation_token->cancelled(); });
         });
 
+    // Image generation (flux2-klein roadmap): OpenAI images contract; the handler
+    // validates and answers 501 until the engine lands (docs/flux2-klein-plan.md).
+    server->register_handler("POST", "/v1/images/generations",
+        [rest_handler](const http::request<http::string_body>& req,
+            std::function<void(const json&)> send_response,
+            std::function<void(const json&, bool)> send_streaming_response,
+            std::shared_ptr<HttpSession> session,
+            std::shared_ptr<CancellationToken> cancellation_token) {
+                json request_json;
+                if (!req.body().empty()) {
+                    request_json = take_request_body(req, session);
+                }
+                rest_handler->handle_images_generations(request_json, send_response,
+                    [&] { return cancellation_token && cancellation_token->cancelled(); });
+        });
+
     // Reranking (flm serve <rerank tag>): the Jina / Cohere / llama.cpp request shape on every path they use.
     for (const char* path : {"/v1/rerank", "/rerank", "/v1/reranking", "/api/rerank"}) {
         server->register_handler("POST", path,

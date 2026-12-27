@@ -80,7 +80,11 @@ public:
     void handle_rerank(const json& request,
                        std::function<void(const json&)> send_response,
                        std::function<bool()> cancelled = [] { return false; });
-    
+
+    void handle_images_generations(const json& request,
+                                   std::function<void(const json&)> send_response,
+                                   std::function<bool()> cancelled = [] { return false; });
+
 
     void handle_models(const json& request,
                       std::function<void(const json&)> send_response,

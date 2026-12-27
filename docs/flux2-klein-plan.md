@@ -14,19 +14,22 @@
   36 couches, hidden 2560, 32 têtes Q / 8 têtes KV, head_dim 128, vocab 15 1936,
   embeddings tied. L'architecture est exactement celle que l'engine `qwen3_npu`
   de FLM sait déjà faire tourner (tag `qwen3` / `qwen3-it` dans `src/model_list.json`).
-- **Correction importante** : le prompt embeds n'est PAS l'avant-dernière couche.
-  `Flux2Pipeline._get_prompt_embeds` concatène les hidden states des **couches
-  (10, 20, 30)** → `3 × 2560 = 7680` dims (= `joint_attention_dim` du DiT).
-- Le prompt est enveloppé dans un **chat template avec system message**
-  (`SYSTEM_MESSAGE` dans le pipeline), padding à **512 tokens**, attention mask.
+- **Correction (validée sur `pipeline_flux2_klein.py`, diffusers 0.43)** : le
+  prompt embeds n'est PAS l'avant-dernière couche. `Flux2KleinPipeline._get_qwen3_prompt_embeds`
+  concatène les hidden states des **couches (9, 18, 27)** → `3 × 2560 = 7680` dims
+  (= `joint_attention_dim` du DiT). (Les couches (10, 20, 30) existent mais dans le
+  pipeline de base `Flux2Pipeline` à encodeur Mistral — pas pour Klein.)
+- Le prompt est enveloppé dans le **chat template Qwen3 sans system message**
+  (`add_generation_prompt=True`, `enable_thinking=False`), padding à **512 tokens**,
+  attention mask.
 - **Attention aux poids** : le Qwen3 de FLUX.2 est *fine-tuné* pour la génération
   d'image. On ne peut PAS réutiliser les `qwen3:4b` de FLM ; il faut convertir le
   `text_encoder/*.safetensors` de FLUX avec `FLM_Q4NX_Converter`.
 - **Précédent dans le repo** : `flm-dev-kit/FLM_DLL/detail/qwen3_rerank_npu/` est
   une copie de l'engine qwen3 qui remplace le LM head par une projection sur les
   hidden states. C'est le gabarit exact pour « exposer les hidden states au lieu
-  de l'échantillonnage ». Pour taper les couches 10/20/30, découper la séquence NPU
-  en 3 runs (1→10, 11→20, 21→30), chacun écrivant sa sortie dans un buffer shim.
+  de l'échantillonnage ». Pour taper les couches 9/18/27, découper la séquence NPU
+  en 3 runs (1→9, 10→18, 19→27), chacun écrivant sa sortie dans un buffer shim.
 
 ### Brique 2 — Backbone DiT : **les kernels existent, spec exacte ci-dessous**
 
@@ -54,9 +57,27 @@
   `use_dynamic_shifting=true`, `shift=3.0`, `base_shift=0.5`, `max_shift=1.15`,
   `mu = compute_empirical_mu(image_seq_len, num_steps)` (formule à porter depuis
   `diffusers/schedulers/scheduling_flow_match_euler_discrete.py`). Modèle distillé :
-  **pas de CFG**, `guidance=None`, 4 steps.
+  **pas de CFG**, `guidance=None`, 4 steps. Sigmas d'entrée : `linspace(1.0, 1/4, 4)`.
 - Séquence de tokens : 1024 tokens image (512×512 → latent 64×64 → pack 2×2 → 32×32)
   + jusqu'à 512 tokens texte = **1536 tokens max**, 24 têtes → très adapté à l'AIE.
+
+### Brique 2 bis — Audit du kernel VisionAttention (seq 1536 / head_dim 128)
+
+Vérifié dans `FLM_Xclbin/VisionAttention/hostAttention_whoel_array/` (Makefile,
+`iron/attention_bf16_aie.py`, `iron/attention_MT.py`, `kernel/attention/attention_8_8_8/`,
+`host/AttentionRumtimeSequence.hpp`) :
+
+| Question | Verdict |
+|---|---|
+| **seq_len max** | Buffers shim build-time `SHIM_L_SEQ = SHIM_S_SEQ = 4096` (défaut, jamais surchargé par model_type). **seq=1536 passe nativement** : chunking Q en tranches de 128 lignes/colonne (LQ_PER_CT=32 × 4 CT) → 1536 = 12×128 ; chunking KV en 512 (LK_PER_CT) → 1536 = 3×512. Aucune division avec reste. |
+| **head_dim=128** | **Aucun variant pré-construit** : les `.cc` instanciés couvrent DH ∈ {64, 72, 80, 96} uniquement. Le template l'accepte (`static_assert(DH % s == 0)`, s=8 → 128 ✓) et le budget SRAM est large (CT local : S_buffer 32×512 bf16 = 32 Ko, KV ping-pong 2×32×128×2 B = 16 Ko, Q 8 Ko ≪ 512 Ko/tile ; MT : tuile KV (128, 8·128) bf16 = 256 Ko < 512 Ko). → **Phase 3 : instancier `attention_*_DH_128.cc` et rebuilder l'xclbin** (rebuild paramétrique, pas une réécriture), avec validation fp64 comme pour `Qwen3_5/bidirectional_attention_prefill`. |
+| **24 têtes** | Le runtime itère sur les têtes (`NUM_OF_DH`, `head_idx_start`) : 24 têtes sans contrainte de build. |
+| **Padding** | Avertissement du README `bidirectional_attention_prefill` : le MMUL bf16 est émulé en bfp16 ; un V de padding non nul détruit la précision des V réels du bloc. Les 512 tokens texte paddés devront avoir **V=0 et K masqués**. |
+| **Précédent bidirectionnel** | `Qwen3_5/bidirectional_attention_prefill` (d3) : attention full-bidirectionnelle testée jusqu'à L_valid=4096 contre référence fp64 — la sémantique non-causale existe déjà sur AIE, mais en DH=256/8 têtes (forme d3). |
+
+**Conclusion : seq=1536 ne demande aucun tiling ; head_dim=128 demande une
+nouvelle instanciation du kernel VisionAttention (risque modéré, chemin de
+validation déjà tracé par le kernel d3).**
 
 ### Brique 3 — VAE sur CPU : **confirmé, et l'encodeur n'est pas nécessaire (t2i)**
 
@@ -112,16 +133,15 @@ Nouveaux artefacts :
 
 ## 2. Roadmap en phases (chacune livre quelque chose de testable)
 
-**Phase 0 — Fork & spectre (0,5 j)**
-Fork GitHub (depuis votre compte), branche `flux2-klein`, ce document,
-squelette de route renvoyant `501 Not Implemented`, CI inchangée.
+**Phase 0 — Fork & spectre (0,5 j)** ✅ fait
+Fork GitHub (depuis votre compte), branche `flux2-klein`, ce document.
 
-**Phase 1 — Vecteurs d'or (1–2 j, sur la machine Ryzen AI)**
-Script Python (diffusers) qui dump pour un prompt/seed fixes :
-input_ids, prompt_embeds [512,7680], latents init, x_t à chaque pas de chaque
-step, sortie DiT (velocity), latents finaux, image décodée PNG.
-→ fixture de test C++ (`tests/flux2_golden/`). C'est le filet de sécurité de
-toutes les phases suivantes (packing, RoPE, BN, mu du scheduler, ordre des axes).
+**Phase 1 — Vecteurs d'or (1–2 j)** ✅ scripts livrés
+`tools/flux2_golden/dump_golden.py` : CPU, seed=42, dump brut + `metadata.json`
+à chaque frontière (prompt_embeds, txt_ids/img_ids, latents_init, timesteps/sigmas,
+sorties DiT step 1..4, latents_post_bn, ref_512.png). Route
+`POST /v1/images/generations` enregistrée (validation + 501) et test lodepng
+bit-exact (`src/test/flux2_png_roundtrip/`, PASS).
 
 **Phase 2 — Pipeline complet CPU (3–5 j)**
 `image_handler` + `flux2_pipeline` + VAE CPU + DiT CPU (GEMM AVX-512 bf16,
@@ -147,9 +167,10 @@ baseline diffusers ; `flm image` CLI ; docs.
 
 ## 3. Risques identifiés
 
-1. **Attention non-causale sur AIE** : vérifier que `VisionAttention` accepte
-   seq 1536 et head_dim 128 sans fenêtre ; sinon adapter le kernel MLIR
-   (`FLM_Xclbin/VisionAttention/`). C'est LE risque n°1 de la Phase 3.
+1. **Attention non-causale sur AIE** : ~~inconnu~~ → **audité** : seq=1536 passe
+   nativement (buffers 4096, chunking 128/512 sans reste) ; head_dim=128 exige
+   une instanciation `DH_128` du kernel VisionAttention (voir « Brique 2 bis »).
+   Le chemin de validation fp64 du kernel d3 sert de modèle.
 2. **Softmax / LayerNorm hors NPU** : les petits ops (AdaLN, RMSNorm qk,
    softmax) sur CPU Zen 5 ajoutent des transferts shim↔RAM ; à batcher par bloc.
 3. **Parité numérique bf16** : figer l'ordre des accumulations dans les tests,
