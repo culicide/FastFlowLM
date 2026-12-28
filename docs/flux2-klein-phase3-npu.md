@@ -61,6 +61,17 @@ exécutable.
 **Livrables** : 2 `.cc`, entrée Makefile, driver `tools/flux2_npu/attn128_check.py`,
 xclbin validé, métriques dans ce document.
 
+**Résultats (28/12)** : kernels `attention_32_256_32_16_mm_8_8_8_DH_128[_LOW_PRECISION].cc`
+(flux `no_q_repeat`, LQ=LQ_internal=32 — le flux `q_repeat` a un
+`static_assert(LQ/LQ_internal>1)`) + entrée `FLUX2_KLEIN-VISION-ATTENTION`
+(DH 128, LQ 32, **LK 256** : à DH 128 le buffer S par tile 32×512×2 B = 32 Ko
+dépasse les 64 Ko de mémoire locale tile — LK 256 → 6 passes KV, S = 16 Ko,
+total tile ≈ 54 Ko). Compilation via l'image `ghcr.io/rocm/fastflowlm/aie-build:latest`
+(`-u 1002:1002`, `AIEOPT_DIR=/opt/mlir-aie/install`) : **xclbin généré**
+(`hostAttention_whoel_array/build/xclbins/attention_bf16.xclbin`, 372 Ko).
+Reste : validation numérique fp64 sur Q/K/V réels (driver attn128_check.py, à
+faire avec `--device /dev/accel/accel0` — accès NPU vérifié OK groupe render).
+
 ## 2. WP3.2 — Repacking bfp16 des poids (et activations)
 
 **Contexte** : l'MMUL AIE2 n'a pas de chemin bf16 natif ; il évalue le bf16 en
@@ -87,6 +98,26 @@ précision si l'exposant partagé est mal choisi).
    shim (coût négligeable, vectorisable AVX-512).
 
 **Livrables** : convertisseur étendu, étude précision chiffrée, test unitaire.
+
+**Résultats (Zen 5, 28/12)** — simulation C++ dans `flux2_dit.cpp`
+(`FLM_FLUX2_BFP16=1` : poids quantifiés au chargement + activations quantifiées
+à la consommation de chaque GEMM linéaire **et** des GEMM d'attention QK/PV ;
+blocs de 8 le long de K, exposant partagé E=max floor(log2|x|), grille
+MX-BF16 = multiples de 2^(E-7), clamp ±255 ; `FLM_FLUX2_BFP16_KEEP_IO=1`
+garde img_in/txt_in/final_layer en bf16 CPU) :
+
+| Config | cos dit_out pas 1 | cos dit_out pas 4 | cos latents_post_bn |
+|---|---|---|---|
+| bf16 baseline | 0,99991 | 0,99793 | 0,998 |
+| A : bfp16 partout | 0,99982 | 0,99753 | **0,99775** |
+| B : bfp16 + img_in/txt_in/final_layer CPU | 0,99985 | 0,99737 | 0,99761 |
+
+Image décodée (config B, VAE fp32) : PSNR 37,8 dB vs image_pt, max 140/255
+localisé, visuellement identique au ref_512.png. **Conclusion : le bfp16
+bloc-8 suffit ; garder l'IO sur CPU n'apporte rien (dans le bruit) → tous les
+GEMM peuvent aller sur NPU. Pas besoin de repli bloc 4/scaling.** Le convertisseur
+`--dtype bfp16` quantifie sur la même grille (valeurs exactes en bf16, stockées
+en bf16 ; le layout packed int8+exposant est un sujet WP3.3).
 
 ## 3. WP3.3 — Moteur DiT sur NPU (graphe par bloc, exécution 4×)
 
