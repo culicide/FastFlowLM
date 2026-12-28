@@ -98,7 +98,53 @@ Test : `test_flux2_text_encoder` — charge flux2_text_bfp16, tokenize
 - Auto-detection NPU déjà en place ; sans NPU, repli CPU (GEMM bf16 lents) ou
   repli doré si prompt == golden.
 
-## 6. Risques
+## 6. Résultats (run Zen 5, 28 déc.)
+
+Converti : `flux2_text_bfp16` (298 tenseurs, 6,2 GB). Moteur : load 6,4 s,
+prefill 4,2–5,1 s (froid comme chaud — 162 dispatchs + packing X + attention
+CPU ; marge d'optimisation : cache X, warm BO, attention ~30 ms/couche).
+
+Contrainte trouvée : le packing noyau travaille par blocs de 1024 lignes →
+N=2560 (o_proj, down_proj) est **padding-zéro à N=3072** au registre.
+
+`test_flux2_text_encoder` (prompt doré, 18 tokens réels) :
+
+| métrique | valeur |
+|---|---|
+| cos(all) [512,7680] | **0,999502** (critère ≥ 0,999 PASS) |
+| cos h9 / h18 / h27 | 0,999986 / 0,999559 / 0,998990 |
+| cos lignes réelles | 0,999987 |
+| cos lignes pad | 0,9633 |
+
+Les lignes pad portent l'erreur absolue (~100–200 sur les dims outliers,
+normes 150) : le residual stream de Qwen3 a des outliers énormes (norme
+ligne 0 ≈ 29 000) et l'erreur bfp16 est relative → absolue sur les outliers.
+
+HTTP bout-en-bout (`POST /v1/images/generations`) :
+
+| requête | résultat |
+|---|---|
+| "Un phare au coucher du soleil sur la cote bretonne, peinture a l huile", seed 7 | image correcte (phare breton, huile) — encodeur live sémantiquement valide |
+| prompt doré, seed 42 | PSNR 27,6 dB, max\|d\| 234/255, mean 5,03 — **hors tolérance** (37 dB / 85) |
+
+Analyse de la régression image (indépendante de la Phase 4) :
+1. **Dérive DiT environnementale** : avec les embeds dorés et un build propre
+   de HEAD (d3527d9), cos step4 = 0,99545 (chronos WP3.4 : 0,99704) →
+   max\|d\| 164. Le harness bloc NPU donne cos 0,9996724 = référence WP3.3
+   (xclbin innocent, rebuild 13:42 UTC équivalent). Le suspect est le
+   toolchain hôte (image aie-build repullée 11:57 UTC) qui change les
+   arrondis du chemin CPU (attention FlashAttention, norms). Non
+   reproductible sans l'image précédente.
+2. **Dérive texte bfp16** par-dessus : 164 → 234 (lignes pad).
+
+Options si la fidélité golden doit revenir :
+- GEMM texte CPU bf16 rapide (dpbf16, ~0,5–1 s estimé) pour tout ou partie
+  des couches (les dernières surtout) ;
+- re-épingler l'image aie-build d'avant 11:57 UTC pour le build hôte ;
+- recalibrer la tolérance du test golden en mode texte live (le critère
+  85/37 dB avait été calibré DiT-seul, ancien toolchain).
+
+## 7. Risques
 
 - **Dérive cumulée bfp16 sur 27 couches** : le golden est bf16 ; si
   cos < 0,999, options : bf16 `dpbf16` CPU pour les 3 dernières couches, ou
