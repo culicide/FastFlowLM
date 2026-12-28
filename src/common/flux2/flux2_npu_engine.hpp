@@ -17,6 +17,14 @@ bool flux2_npu_active();
 /// once. ptr identity is later used by flux2_npu_gemm to find the packed copy.
 void flux2_npu_register_weight(const std::string& name, const float* w, int N, int K);
 
+/// Handle variant: returns a non-zero id (0 on failure) instead of keying on
+/// the source pointer, so the caller may free the fp32 source after packing.
+/// Used by the text encoder, whose fused weights are built once at load.
+std::uint64_t flux2_npu_register_weight_ex(const std::string& name, const float* w, int N, int K);
+
+/// out[M,N] = A[M,K] @ W[N,K]^T for a handle-registered weight (N,K implied).
+bool flux2_npu_gemm_h(std::uint64_t handle, const float* A, int M, float* out);
+
 /// out[M,N] = A[M,K] @ W[N,K]^T on the NPU if W was registered and shapes fit;
 /// returns false (nothing written) otherwise.
 bool flux2_npu_gemm(const float* A, int M, const float* W, int N, int K, float* out);

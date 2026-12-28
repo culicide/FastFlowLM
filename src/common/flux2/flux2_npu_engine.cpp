@@ -99,6 +99,8 @@ struct Engine {
     npu_app_manager* gm = nullptr;
     npu_app_manager* am = nullptr;
     std::unordered_map<const float*, WEnt> by_ptr;
+    std::unordered_map<uint64_t, WEnt> by_id;
+    uint64_t next_id = 1;
     std::map<std::tuple<const float*, const float*, const float*>, WEnt> fused3;
     std::mutex mu;
     std::map<std::tuple<int, int, int, bool>, std::unique_ptr<GemmApp>> apps;
@@ -161,22 +163,58 @@ bool flux2_npu_active() {
     return g_init_ok;
 }
 
-void flux2_npu_register_weight(const std::string& name, const float* w, int N, int K) {
-    if (!flux2_npu_active()) return;
-    if (N % 1024 != 0 || K % 128 != 0) return;  // kernel constraints -> CPU fallback
+bool gemm_core(const WEnt& ent, const float* A, int M, int N, int K, float* out);  // fwd
+
+static bool pack_went(WEnt& ent, const float* w, int N, int K) {
+    if (N % 1024 != 0 || K % 128 != 0) {
+        std::fprintf(stderr, "flux2_npu: reject weight N=%d K=%d\n", N, K);
+        return false;  // kernel constraints -> CPU fallback
+    }
     const int kc = K / 128;
-    if (kc > 24 && kc % 4 != 0) return;
+    if (kc > 24 && kc % 4 != 0) {
+        std::fprintf(stderr, "flux2_npu: reject weight N=%d K=%d (kc=%d)\n", N, K, kc);
+        return false;
+    }
     std::vector<bf16> wb(static_cast<size_t>(N) * K);
 #pragma omp parallel for schedule(static)
     for (size_t i = 0; i < wb.size(); ++i) wb[i] = f2bf(w[i]);
-    WEnt ent;
     ent.N = N;
     ent.K = K;
     ent.packed.resize(bfp16_gemm::w_bytes(N, K));
     pack_w(ent.packed.data(), wb.data(), N, K);
+    return true;
+}
+
+void flux2_npu_register_weight(const std::string& name, const float* w, int N, int K) {
+    if (!flux2_npu_active()) return;
+    WEnt ent;
+    if (!pack_went(ent, w, N, K)) return;
     std::lock_guard<std::mutex> lk(g_eng->mu);
     g_eng->by_ptr.emplace(w, std::move(ent));
     (void)name;
+}
+
+std::uint64_t flux2_npu_register_weight_ex(const std::string& name, const float* w, int N, int K) {
+    if (!flux2_npu_active()) return 0;
+    WEnt ent;
+    if (!pack_went(ent, w, N, K)) return 0;
+    std::lock_guard<std::mutex> lk(g_eng->mu);
+    const std::uint64_t id = g_eng->next_id++;
+    g_eng->by_id.emplace(id, std::move(ent));
+    (void)name;
+    return id;
+}
+
+bool flux2_npu_gemm_h(std::uint64_t handle, const float* A, int M, float* out) {
+    if (!g_init_ok || !handle) return false;
+    WEnt* ent = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_eng->mu);
+        auto it = g_eng->by_id.find(handle);
+        if (it == g_eng->by_id.end()) return false;
+        ent = &it->second;
+    }
+    return gemm_core(*ent, A, M, ent->N, ent->K, out);
 }
 
 bool gemm_core(const WEnt& ent, const float* A, int M, int N, int K, float* out) {
