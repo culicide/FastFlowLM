@@ -51,13 +51,25 @@ void handle_generations(const nlohmann::json& request,
         }
     }
 
-    // size: Phase 2 supports the 512x512 golden geometry only.
+    // size: "WxH", both multiples of 16 in [256, 1536] (WP5.5 multi-resolution).
+    int width = 512, height = 512;
     if (const auto it = request.find("size"); it != request.end() && it->is_string()) {
         const std::string size = it->get<std::string>();
-        if (size != "512x512") {
-            bad("Invalid 'size': flux2-klein:4b currently supports \"512x512\" only.", "size");
+        const auto xpos = size.find('x');
+        int w = -1, h = -1;
+        if (xpos != std::string::npos && xpos > 0 && xpos + 1 < size.size() &&
+            size.substr(0, xpos).find_first_not_of("0123456789") == std::string::npos &&
+            size.substr(xpos + 1).find_first_not_of("0123456789") == std::string::npos) {
+            w = std::stoi(size.substr(0, xpos));
+            h = std::stoi(size.substr(xpos + 1));
+        }
+        if (w < 256 || h < 256 || w > 1536 || h > 1536 || w % 16 != 0 || h % 16 != 0) {
+            bad("Invalid 'size': expected \"WxH\" with W,H multiples of 16 in [256, 1536].",
+                "size");
             return;
         }
+        width = w;
+        height = h;
     }
 
     // n: one image per request for now.
@@ -110,7 +122,7 @@ void handle_generations(const nlohmann::json& request,
 
     std::vector<std::uint8_t> rgb;
     try {
-        rgb = engine.generate(seed, prompt);
+        rgb = engine.generate(seed, prompt, width, height);
     } catch (const std::exception& e) {
         send_response(flm::error_model::make_error(500,
                                                    std::string("flux2-klein generation failed: ") + e.what()));
@@ -118,7 +130,7 @@ void handle_generations(const nlohmann::json& request,
     }
     if (cancelled && cancelled()) return;
 
-    const auto png = flm::png::encode_png_rgb(512, 512, std::span<const std::uint8_t>(rgb));
+    const auto png = flm::png::encode_png_rgb(width, height, std::span<const std::uint8_t>(rgb));
     const std::string b64 = base64::to_base64(
         std::string_view(reinterpret_cast<const char*>(png.data()), png.size()));
     nlohmann::json resp;

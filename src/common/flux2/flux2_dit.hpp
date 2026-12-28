@@ -55,9 +55,12 @@ public:
     /// \param timestep the value handed to the model, i.e. scheduler_t / 1000
     ///        already rounded to the bf16 grid (matches the pipeline).
     /// \param out      [kImgLen, kInCh] bf16 bits (noise prediction).
+    /// \param img_len number of image patches (default 1024 = 512x512); any
+    ///        positive value works, the engine picks multiples of 16 pixels.
     void step(const std::uint16_t* latents, const std::uint16_t* prompt_embeds,
               const std::int64_t* txt_ids, const std::int64_t* img_ids,
-              float timestep, std::vector<std::uint16_t>& out);
+              float timestep, std::vector<std::uint16_t>& out,
+              int img_len = DitDims::kImgLen);
 
     bool loaded() const { return loaded_; }
 

@@ -304,10 +304,10 @@ void rope_apply(float* x, int S, const float* cos_t, const float* sin_t) {
 
 /// Flux2PosEmbed over 4 axes of 32 (theta 2000), f64 like torch CPU.
 void build_rope(const std::int64_t* txt_ids, const std::int64_t* img_ids,
-                float* cos_t, float* sin_t) {
+                float* cos_t, float* sin_t, int seq_len) {
     double freq[16];
     for (int j = 0; j < 16; ++j) freq[j] = 1.0 / std::pow(D::kRopeTheta, (2.0 * j) / 32.0);
-    for (int s = 0; s < D::kSeqLen; ++s) {
+    for (int s = 0; s < seq_len; ++s) {
         const std::int64_t* ids = (s < D::kTxtLen) ? txt_ids + static_cast<std::size_t>(s) * 4
                                                    : img_ids + static_cast<std::size_t>(s - D::kTxtLen) * 4;
         for (int a = 0; a < 4; ++a) {
@@ -408,7 +408,8 @@ void DitModel::load(const std::string& dir) {
 
 void DitModel::step(const std::uint16_t* latents, const std::uint16_t* prompt_embeds,
                     const std::int64_t* txt_ids, const std::int64_t* img_ids,
-                    float timestep, std::vector<std::uint16_t>& out) {
+                    float timestep, std::vector<std::uint16_t>& out, int img_len) {
+    const int seq_len = D::kTxtLen + img_len;
     // ---- 1. timestep embedding (pipeline passes t/1000; model multiplies by 1000)
     const float t1000 = rbf(rbf(timestep) * 1000.0f);
     std::vector<float> tproj(256);
@@ -443,18 +444,18 @@ void DitModel::step(const std::uint16_t* latents, const std::uint16_t* prompt_em
     dump_dbg(debug_dir, "02_mod_single", mod_single);
 
     // ---- 3. input projections
-    std::vector<float> img_lat(D::kImgLen * D::kInCh), txt_pe(D::kTxtLen * D::kTxtCh);
+    std::vector<float> img_lat(img_len * D::kInCh), txt_pe(D::kTxtLen * D::kTxtCh);
     bf16_to_f32(latents, img_lat.data(), img_lat.size());
     bf16_to_f32(prompt_embeds, txt_pe.data(), txt_pe.size());
     std::vector<float> img, txt;
-    linear_f(img, D::kImgLen, D::kDim, D::kInCh, img_lat.data(), W("x_embedder.weight"), true);
+    linear_f(img, img_len, D::kDim, D::kInCh, img_lat.data(), W("x_embedder.weight"), true);
     linear_f(txt, D::kTxtLen, D::kDim, D::kTxtCh, txt_pe.data(), W("context_embedder.weight"), true);
     dump_dbg(debug_dir, "03_img0", img);
     dump_dbg(debug_dir, "03_txt0", txt);
 
     // ---- 4. RoPE tables [1536,128]
-    std::vector<float> cos_t(D::kSeqLen * D::kHeadDim), sin_t(D::kSeqLen * D::kHeadDim);
-    build_rope(txt_ids, img_ids, cos_t.data(), sin_t.data());
+    std::vector<float> cos_t(seq_len * D::kHeadDim), sin_t(seq_len * D::kHeadDim);
+    build_rope(txt_ids, img_ids, cos_t.data(), sin_t.data(), seq_len);
     dump_dbg(debug_dir, "04_rope_cos", cos_t);
     dump_dbg(debug_dir, "04_rope_sin", sin_t);
 
@@ -467,54 +468,54 @@ void DitModel::step(const std::uint16_t* latents, const std::uint16_t* prompt_em
         const float* mi = mod_img.data();  // sets: [msa, mlp] of (shift,scale,gate)
         const float* mt = mod_txt.data();
         // img stream pre-attn
-        a = img; layer_norm_rows(a.data(), D::kImgLen, D::kDim, D::kEps);
-        modulate(a.data(), D::kImgLen, D::kDim, mi + D::kDim, mi);            // scale_msa, shift_msa
+        a = img; layer_norm_rows(a.data(), img_len, D::kDim, D::kEps);
+        modulate(a.data(), img_len, D::kDim, mi + D::kDim, mi);            // scale_msa, shift_msa
         b = txt; layer_norm_rows(b.data(), D::kTxtLen, D::kDim, D::kEps);
         modulate(b.data(), D::kTxtLen, D::kDim, mt + D::kDim, mt);            // c_scale_msa, c_shift_msa
         // qkv (img side: to_q/k/v ; txt side: add_q/k_proj, add_v_proj)
         std::vector<float> qi, ki, vi, qt, kt, vt;
-        linear_f_qkv(qi, ki, vi, D::kImgLen, D::kDim, D::kDim, a.data(), W(p + "attn.to_q.weight"),
+        linear_f_qkv(qi, ki, vi, img_len, D::kDim, D::kDim, a.data(), W(p + "attn.to_q.weight"),
                      W(p + "attn.to_k.weight"), W(p + "attn.to_v.weight"));
         linear_f_qkv(qt, kt, vt, D::kTxtLen, D::kDim, D::kDim, b.data(),
                      W(p + "attn.add_q_proj.weight"), W(p + "attn.add_k_proj.weight"),
                      W(p + "attn.add_v_proj.weight"));
         // QK RMSNorm BEFORE RoPE
-        rmsnorm_heads(qi.data(), D::kImgLen * D::kHeads, W(p + "attn.norm_q.weight"), D::kEps);
-        rmsnorm_heads(ki.data(), D::kImgLen * D::kHeads, W(p + "attn.norm_k.weight"), D::kEps);
+        rmsnorm_heads(qi.data(), img_len * D::kHeads, W(p + "attn.norm_q.weight"), D::kEps);
+        rmsnorm_heads(ki.data(), img_len * D::kHeads, W(p + "attn.norm_k.weight"), D::kEps);
         rmsnorm_heads(qt.data(), D::kTxtLen * D::kHeads, W(p + "attn.norm_added_q.weight"), D::kEps);
         rmsnorm_heads(kt.data(), D::kTxtLen * D::kHeads, W(p + "attn.norm_added_k.weight"), D::kEps);
         // concat [txt | img]
-        std::vector<float> q(D::kSeqLen * D::kDim), k(D::kSeqLen * D::kDim), v(D::kSeqLen * D::kDim);
+        std::vector<float> q(seq_len * D::kDim), k(seq_len * D::kDim), v(seq_len * D::kDim);
         std::memcpy(q.data(), qt.data(), qt.size() * sizeof(float));
         std::memcpy(q.data() + static_cast<std::size_t>(D::kTxtLen) * D::kDim, qi.data(), qi.size() * sizeof(float));
         std::memcpy(k.data(), kt.data(), kt.size() * sizeof(float));
         std::memcpy(k.data() + static_cast<std::size_t>(D::kTxtLen) * D::kDim, ki.data(), ki.size() * sizeof(float));
         std::memcpy(v.data(), vt.data(), vt.size() * sizeof(float));
         std::memcpy(v.data() + static_cast<std::size_t>(D::kTxtLen) * D::kDim, vi.data(), vi.size() * sizeof(float));
-        rope_apply(q.data(), D::kSeqLen, cos_t.data(), sin_t.data());
-        rope_apply(k.data(), D::kSeqLen, cos_t.data(), sin_t.data());
+        rope_apply(q.data(), seq_len, cos_t.data(), sin_t.data());
+        rope_apply(k.data(), seq_len, cos_t.data(), sin_t.data());
         if (blk == 0) {  // oracle for the NPU VisionAttention kernel (WP3.1)
             dump_dbg(debug_dir, "05a_q_b0", q);
             dump_dbg(debug_dir, "05b_k_b0", k);
             dump_dbg(debug_dir, "05c_v_b0", v);
         }
         // attention + split outputs
-        std::vector<float> attn_out(D::kSeqLen * D::kDim);
-        joint_attention(attn_out.data(), q.data(), k.data(), v.data(), D::kSeqLen);
+        std::vector<float> attn_out(seq_len * D::kDim);
+        joint_attention(attn_out.data(), q.data(), k.data(), v.data(), seq_len);
         std::vector<float> o_txt, o_img;
         linear_f(o_txt, D::kTxtLen, D::kDim, D::kDim, attn_out.data(), W(p + "attn.to_add_out.weight"));
-        linear_f(o_img, D::kImgLen, D::kDim, D::kDim,
+        linear_f(o_img, img_len, D::kDim, D::kDim,
                  attn_out.data() + static_cast<std::size_t>(D::kTxtLen) * D::kDim, W(p + "attn.to_out.0.weight"));
         // gated residuals
-        add_gated(img.data(), D::kImgLen, D::kDim, mi + 2 * D::kDim, o_img.data());  // gate_msa
+        add_gated(img.data(), img_len, D::kDim, mi + 2 * D::kDim, o_img.data());  // gate_msa
         add_gated(txt.data(), D::kTxtLen, D::kDim, mt + 2 * D::kDim, o_txt.data());  // c_gate_msa
         // FF img
-        c = img; layer_norm_rows(c.data(), D::kImgLen, D::kDim, D::kEps);
-        modulate(c.data(), D::kImgLen, D::kDim, mi + 4 * D::kDim, mi + 3 * D::kDim);  // scale_mlp, shift_mlp
-        linear_f(d, D::kImgLen, 2 * D::kMlpInner, D::kDim, c.data(), W(p + "ff.linear_in.weight"));
-        swiglu(d.data(), D::kImgLen, D::kMlpInner, e);
-        linear_f(f, D::kImgLen, D::kDim, D::kMlpInner, e.data(), W(p + "ff.linear_out.weight"));
-        add_gated(img.data(), D::kImgLen, D::kDim, mi + 5 * D::kDim, f.data());       // gate_mlp
+        c = img; layer_norm_rows(c.data(), img_len, D::kDim, D::kEps);
+        modulate(c.data(), img_len, D::kDim, mi + 4 * D::kDim, mi + 3 * D::kDim);  // scale_mlp, shift_mlp
+        linear_f(d, img_len, 2 * D::kMlpInner, D::kDim, c.data(), W(p + "ff.linear_in.weight"));
+        swiglu(d.data(), img_len, D::kMlpInner, e);
+        linear_f(f, img_len, D::kDim, D::kMlpInner, e.data(), W(p + "ff.linear_out.weight"));
+        add_gated(img.data(), img_len, D::kDim, mi + 5 * D::kDim, f.data());       // gate_mlp
         // FF txt
         c = txt; layer_norm_rows(c.data(), D::kTxtLen, D::kDim, D::kEps);
         modulate(c.data(), D::kTxtLen, D::kDim, mt + 4 * D::kDim, mt + 3 * D::kDim);
@@ -526,41 +527,41 @@ void DitModel::step(const std::uint16_t* latents, const std::uint16_t* prompt_em
     }
 
     // ---- 6. single-stream blocks over [txt | img]
-    std::vector<float> x(D::kSeqLen * D::kDim);
+    std::vector<float> x(seq_len * D::kDim);
     std::memcpy(x.data(), txt.data(), txt.size() * sizeof(float));
     std::memcpy(x.data() + static_cast<std::size_t>(D::kTxtLen) * D::kDim, img.data(), img.size() * sizeof(float));
     for (int blk = 0; blk < D::kSingleBlocks; ++blk) {
         const std::string p = "single_transformer_blocks." + std::to_string(blk) + ".";
         const float* ms = mod_single.data();  // (shift, scale, gate)
         if (blk == 0) dump_dbg(debug_dir, "06a_x_in", x);
-        a = x; layer_norm_rows(a.data(), D::kSeqLen, D::kDim, D::kEps);
-        modulate(a.data(), D::kSeqLen, D::kDim, ms + D::kDim, ms);
+        a = x; layer_norm_rows(a.data(), seq_len, D::kDim, D::kEps);
+        modulate(a.data(), seq_len, D::kDim, ms + D::kDim, ms);
         if (blk == 0) dump_dbg(debug_dir, "06f_a", a);
-        linear_f(b, D::kSeqLen, 3 * D::kDim + 2 * D::kMlpInner, D::kDim, a.data(),
+        linear_f(b, seq_len, 3 * D::kDim + 2 * D::kMlpInner, D::kDim, a.data(),
                  W(p + "attn.to_qkv_mlp_proj.weight"));
         if (blk == 0) dump_dbg(debug_dir, "06g_b", b);
         // split qkv | mlp
-        std::vector<float> q(D::kSeqLen * D::kDim), k(D::kSeqLen * D::kDim), v(D::kSeqLen * D::kDim);
-        for (int s = 0; s < D::kSeqLen; ++s) {
+        std::vector<float> q(seq_len * D::kDim), k(seq_len * D::kDim), v(seq_len * D::kDim);
+        for (int s = 0; s < seq_len; ++s) {
             const float* row = b.data() + static_cast<std::size_t>(s) * (3 * D::kDim + 2 * D::kMlpInner);
             std::memcpy(q.data() + static_cast<std::size_t>(s) * D::kDim, row, D::kDim * sizeof(float));
             std::memcpy(k.data() + static_cast<std::size_t>(s) * D::kDim, row + D::kDim, D::kDim * sizeof(float));
             std::memcpy(v.data() + static_cast<std::size_t>(s) * D::kDim, row + 2 * D::kDim, D::kDim * sizeof(float));
         }
-        rmsnorm_heads(q.data(), D::kSeqLen * D::kHeads, W(p + "attn.norm_q.weight"), D::kEps);
-        rmsnorm_heads(k.data(), D::kSeqLen * D::kHeads, W(p + "attn.norm_k.weight"), D::kEps);
-        rope_apply(q.data(), D::kSeqLen, cos_t.data(), sin_t.data());
-        rope_apply(k.data(), D::kSeqLen, cos_t.data(), sin_t.data());
+        rmsnorm_heads(q.data(), seq_len * D::kHeads, W(p + "attn.norm_q.weight"), D::kEps);
+        rmsnorm_heads(k.data(), seq_len * D::kHeads, W(p + "attn.norm_k.weight"), D::kEps);
+        rope_apply(q.data(), seq_len, cos_t.data(), sin_t.data());
+        rope_apply(k.data(), seq_len, cos_t.data(), sin_t.data());
         if (blk == 0) {
             dump_dbg(debug_dir, "06c_q_s0", q);
             dump_dbg(debug_dir, "06d_k_s0", k);
             dump_dbg(debug_dir, "06e_v_s0", v);
         }
-        std::vector<float> attn_out(D::kSeqLen * D::kDim);
+        std::vector<float> attn_out(seq_len * D::kDim);
         const char* npu_dir = (blk == 0) ? std::getenv("FLM_FLUX2_NPU_ATTN") : nullptr;
         const char* npu_tool = std::getenv("FLM_FLUX2_NPU_TOOL");
         const char* npu_xcl = std::getenv("FLM_FLUX2_NPU_XCLBIN");
-        if (npu_dir && *npu_dir && npu_tool && npu_xcl) {
+        if (npu_dir && *npu_dir && npu_tool && npu_xcl && seq_len == D::kSeqLen) {
             // attention on the NPU xclbin via the attn128_host tool (WP3.3 block harness)
             const std::string d = npu_dir;
             auto wr = [&](const char* nm, const std::vector<float>& t) {
@@ -574,32 +575,32 @@ void DitModel::step(const std::uint16_t* latents, const std::uint16_t* prompt_em
             const std::string cmd = std::string(npu_tool) + " --xclbin " + npu_xcl + " --data " + d + " --out " + d + "o.bin --runs 1 --padzero";
             const int rc = std::system(cmd.c_str());
             if (rc != 0) throw std::runtime_error("flux2_dit: NPU attention failed rc=" + std::to_string(rc));
-            std::vector<std::uint16_t> h(std::size_t(D::kSeqLen) * D::kDim);
+            std::vector<std::uint16_t> h(std::size_t(seq_len) * D::kDim);
             std::ifstream f(d + "o.bin", std::ios::binary);
             if (!f.read(reinterpret_cast<char*>(h.data()), h.size() * 2))
                 throw std::runtime_error("flux2_dit: o.bin short read");
             bf16_to_f32(h.data(), attn_out.data(), h.size());
         } else {
-            joint_attention(attn_out.data(), q.data(), k.data(), v.data(), D::kSeqLen);
+            joint_attention(attn_out.data(), q.data(), k.data(), v.data(), seq_len);
         }
         // mlp half: [1536, 18432] -> SwiGLU -> [1536, 9216]
-        std::vector<float> mlp_in(static_cast<std::size_t>(D::kSeqLen) * 2 * D::kMlpInner);
-        for (int s = 0; s < D::kSeqLen; ++s) {
+        std::vector<float> mlp_in(static_cast<std::size_t>(seq_len) * 2 * D::kMlpInner);
+        for (int s = 0; s < seq_len; ++s) {
             const float* row = b.data() + static_cast<std::size_t>(s) * (3 * D::kDim + 2 * D::kMlpInner) + 3 * D::kDim;
             std::memcpy(mlp_in.data() + static_cast<std::size_t>(s) * 2 * D::kMlpInner, row,
                         2 * D::kMlpInner * sizeof(float));
         }
-        swiglu(mlp_in.data(), D::kSeqLen, D::kMlpInner, c);
+        swiglu(mlp_in.data(), seq_len, D::kMlpInner, c);
         // cat [attn_out, swiglu] -> to_out
-        std::vector<float> cat(static_cast<std::size_t>(D::kSeqLen) * (D::kDim + D::kMlpInner));
-        for (int s = 0; s < D::kSeqLen; ++s) {
+        std::vector<float> cat(static_cast<std::size_t>(seq_len) * (D::kDim + D::kMlpInner));
+        for (int s = 0; s < seq_len; ++s) {
             float* dst = cat.data() + static_cast<std::size_t>(s) * (D::kDim + D::kMlpInner);
             std::memcpy(dst, attn_out.data() + static_cast<std::size_t>(s) * D::kDim, D::kDim * sizeof(float));
             std::memcpy(dst + D::kDim, c.data() + static_cast<std::size_t>(s) * D::kMlpInner,
                         D::kMlpInner * sizeof(float));
         }
-        linear_f(d, D::kSeqLen, D::kDim, D::kDim + D::kMlpInner, cat.data(), W(p + "attn.to_out.weight"));
-        add_gated(x.data(), D::kSeqLen, D::kDim, ms + 2 * D::kDim, d.data());  // gate
+        linear_f(d, seq_len, D::kDim, D::kDim + D::kMlpInner, cat.data(), W(p + "attn.to_out.weight"));
+        add_gated(x.data(), seq_len, D::kDim, ms + 2 * D::kDim, d.data());  // gate
         if (blk == 0) dump_dbg(debug_dir, "06_x_s0", x);
         if (blk == 0) dump_dbg(debug_dir, "06b_x_out", x);
     }
@@ -608,10 +609,10 @@ void DitModel::step(const std::uint16_t* latents, const std::uint16_t* prompt_em
     std::vector<float> img_out(x.begin() + static_cast<std::size_t>(D::kTxtLen) * D::kDim, x.end());
     std::vector<float> out_mod;
     linear_f(out_mod, 1, 2 * D::kDim, D::kDim, silu_temb.data(), W("norm_out.linear.weight"));
-    layer_norm_rows(img_out.data(), D::kImgLen, D::kDim, D::kEps);
-    modulate(img_out.data(), D::kImgLen, D::kDim, out_mod.data(), out_mod.data() + D::kDim);  // scale, shift
+    layer_norm_rows(img_out.data(), img_len, D::kDim, D::kEps);
+    modulate(img_out.data(), img_len, D::kDim, out_mod.data(), out_mod.data() + D::kDim);  // scale, shift
     dump_dbg(debug_dir, "07_img_norm_out", img_out);
-    linear_f(g, D::kImgLen, D::kInCh, D::kDim, img_out.data(), W("proj_out.weight"), true);
+    linear_f(g, img_len, D::kInCh, D::kDim, img_out.data(), W("proj_out.weight"), true);
 
     out.resize(g.size());
     f32_to_bf16(g.data(), out.data(), g.size());

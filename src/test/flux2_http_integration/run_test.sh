@@ -28,7 +28,7 @@ pass "server up on :$PORT"
 # --- validation cases (fast) ---
 code() { curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/v1/images/generations" -H 'Content-Type: application/json' -d "$1"; }
 for tc in '{"prompt":"x","steps":20}|steps!=4' \
-          '{"prompt":"x","size":"1024x1024"}|size!=512' \
+          '{"prompt":"x","size":"513x513"}|size not multiple of 16' \
           '{"prompt":"x","seed":"abc"}|seed non-integer' \
           '{"prompt":"x","seed":-1}|seed negative' \
           '{"prompt":"x","n":2}|n!=1' \
