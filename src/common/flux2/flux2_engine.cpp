@@ -56,10 +56,28 @@ void Flux2Engine::load(const std::string& assets_dir) {
         bn_mean_[c] = rbf(bn_mean_[c]);
         bn_std_[c] = rbf(bn_std_[c]);
     }
+    // Phase 4: live text encoder (optional). Requires the NPU GEMM backend.
+    if (std::ifstream(assets_dir + "/text/manifest.json").good()) {
+        try {
+            text_ = std::make_unique<Flux2TextEngine>();
+            text_->load(assets_dir + "/text");
+            tok_ = std::make_unique<Flux2QwenTokenizer>();
+            if (!tok_->load(assets_dir + "/tokenizer"))
+                throw std::runtime_error("tokenizer load failed in " + assets_dir +
+                                         "/tokenizer");
+        } catch (const std::exception& e) {
+            std::fprintf(stderr,
+                         "[WARN] flux2: live text encoder unavailable (%s) — falling back "
+                         "to golden prompt_embeds.bin\n",
+                         e.what());
+            text_.reset();
+            tok_.reset();
+        }
+    }
     loaded_ = true;
 }
 
-std::vector<std::uint8_t> Flux2Engine::generate(std::uint64_t seed) {
+std::vector<std::uint8_t> Flux2Engine::generate(std::uint64_t seed, const std::string& prompt) {
     std::lock_guard<std::mutex> lock(mu_);
     if (!loaded_) throw std::runtime_error("flux2 engine: not loaded");
 
@@ -84,9 +102,19 @@ std::vector<std::uint8_t> Flux2Engine::generate(std::uint64_t seed) {
     };
     dump("latents_init_packed.bin", lat.data(), kN, 2);
     std::vector<std::uint16_t> v;
+    // live prompt embeddings (Phase 4) or the golden buffer.
+    std::vector<std::uint16_t> live_embeds;
+    const std::uint16_t* embeds = prompt_embeds_.data();
+    if (text_ && !prompt.empty()) {
+        std::vector<std::int64_t> ids, mask;
+        tok_->encode_prompt(prompt, Flux2TextEngine::kSeq, ids, mask);
+        text_->prefill(ids.data(), mask.data(), live_embeds);
+        embeds = live_embeds.data();
+        std::fprintf(stderr, "[flux2] live text prefill: %.0f ms\n", text_->last_ms());
+    }
     for (int s = 0; s < 4; ++s) {
         const float t_model = rbf(rbf(timesteps_[s]) / 1000.0f);
-        dit_.step(lat.data(), prompt_embeds_.data(), txt_ids_.data(), img_ids_.data(),
+        dit_.step(lat.data(), embeds, txt_ids_.data(), img_ids_.data(),
                   t_model, v);
         euler_flowmatch_step(lat.data(), v.data(), sigmas_[s], sigmas_[s + 1],
                              static_cast<int>(kN), lat);

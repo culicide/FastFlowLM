@@ -78,6 +78,10 @@ void handle_generations(const nlohmann::json& request,
         seed = it->get<std::uint64_t>();
     }
 
+    // prompt: validated non-empty by http_guard; encoded live when the text
+    // engine is loaded (Phase 4), ignored otherwise.
+    const std::string prompt = request.value("prompt", std::string{});
+
     if (const auto it = request.find("response_format");
         it != request.end() && it->is_string() && it->get<std::string>() != "b64_json") {
         bad("Only \"response_format\": \"b64_json\" is supported.", "response_format");
@@ -106,7 +110,7 @@ void handle_generations(const nlohmann::json& request,
 
     std::vector<std::uint8_t> rgb;
     try {
-        rgb = engine.generate(seed);
+        rgb = engine.generate(seed, prompt);
     } catch (const std::exception& e) {
         send_response(flm::error_model::make_error(500,
                                                    std::string("flux2-klein generation failed: ") + e.what()));

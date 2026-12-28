@@ -22,11 +22,14 @@
 #define FLM_COMMON_FLUX2_ENGINE_HPP
 
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
 
 #include "flux2_dit.hpp"
+#include "flux2_qwen_tokenizer.hpp"
+#include "flux2_text_engine.hpp"
 #include "flux2_vae.hpp"
 
 namespace flm::flux2 {
@@ -43,7 +46,10 @@ public:
 
     /// One 512x512 RGB image (3*512*512 bytes, [0,255]) for the given seed.
     /// Serialized on the engine mutex; ~10 min on Zen 5 (fp32 GEMM, Phase 2).
-    std::vector<std::uint8_t> generate(std::uint64_t seed);
+    /// When the live text encoder is loaded (assets/text + assets/tokenizer),
+    /// a non-empty prompt is encoded by it; otherwise the golden
+    /// prompt_embeds.bin is used regardless of the prompt.
+    std::vector<std::uint8_t> generate(std::uint64_t seed, const std::string& prompt = {});
 
     /// The dedicated generation mutex (exposed for status/telemetry).
     std::mutex& mutex() { return mu_; }
@@ -53,7 +59,9 @@ private:
 
     DitModel dit_;
     VaeDecoder vae_;
-    std::vector<std::uint16_t> prompt_embeds_;  // [512*7680] bf16 bits
+    std::unique_ptr<Flux2TextEngine> text_;      // Phase 4 live text encoder
+    std::unique_ptr<Flux2QwenTokenizer> tok_;    // its tokenizer
+    std::vector<std::uint16_t> prompt_embeds_;  // [512*7680] bf16 bits (golden fallback)
     std::vector<std::int64_t> txt_ids_;         // [512*4]
     std::vector<std::int64_t> img_ids_;         // [1024*4]
     std::vector<float> bn_mean_, bn_std_;       // [128]

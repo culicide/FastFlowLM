@@ -17,6 +17,8 @@ set(FLM_FLUX2_SOURCES
     "${FLM_FLUX2_DIR}/flux2_engine.cpp"
     "${FLM_FLUX2_DIR}/flux2_dit.cpp"
     "${FLM_FLUX2_DIR}/flux2_vae.cpp"
+    "${FLM_FLUX2_DIR}/flux2_text_engine.cpp"
+    "${FLM_FLUX2_DIR}/flux2_qwen_tokenizer.cpp"
     "${FLM_SOURCE_DIR}/include/lodepng/lodepng.cpp")
 
 add_executable(test_flux2_http_server test_flux2_http_server.cpp ${FLM_FLUX2_SOURCES})
