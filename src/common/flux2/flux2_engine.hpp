@@ -1,0 +1,68 @@
+/*!
+ * Copyright (c) 2026 Xcsi.
+ * \file flux2_engine.hpp
+ * \brief flux2-klein image generation engine (Phase 2): DiT + VAE singleton.
+ *
+ * Loads the converted DiT/VAE weights and the fixed 512x512/4-step pipeline
+ * tensors once, and serializes whole-image generation behind a dedicated
+ * mutex (memory contention + future NPU serialization, Phase 3).
+ *
+ * Assets directory layout (see tools/flux2_weights/README.md):
+ *   <dir>/dit/manifest.json + weights.bin   (bf16, convert_weights.py)
+ *   <dir>/vae/manifest.json + weights.bin   (fp32)
+ *   <dir>/prompt_embeds.bin  [512*7680] bf16 bits (padded zeros)
+ *   <dir>/txt_ids.bin        [512*4] int64
+ *   <dir>/img_ids.bin        [1024*4] int64
+ *   <dir>/vae_bn_mean.bin    [128] float32
+ *   <dir>/vae_bn_std.bin     [128] float32
+ *   <dir>/timesteps.bin      [4] float32
+ *   <dir>/sigmas.bin         [5] float32
+ */
+#ifndef FLM_COMMON_FLUX2_ENGINE_HPP
+#define FLM_COMMON_FLUX2_ENGINE_HPP
+
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "flux2_dit.hpp"
+#include "flux2_vae.hpp"
+
+namespace flm::flux2 {
+
+class Flux2Engine {
+public:
+    /// Process-wide singleton: weights are ~12 GB of fp32, one copy only.
+    static Flux2Engine& instance();
+
+    /// Loads DiT + VAE + pipeline tensors. Throws std::runtime_error on failure.
+    void load(const std::string& assets_dir);
+
+    bool loaded() const { return loaded_; }
+
+    /// One 512x512 RGB image (3*512*512 bytes, [0,255]) for the given seed.
+    /// Serialized on the engine mutex; ~10 min on Zen 5 (fp32 GEMM, Phase 2).
+    std::vector<std::uint8_t> generate(std::uint64_t seed);
+
+    /// The dedicated generation mutex (exposed for status/telemetry).
+    std::mutex& mutex() { return mu_; }
+
+private:
+    Flux2Engine() = default;
+
+    DitModel dit_;
+    VaeDecoder vae_;
+    std::vector<std::uint16_t> prompt_embeds_;  // [512*7680] bf16 bits
+    std::vector<std::int64_t> txt_ids_;         // [512*4]
+    std::vector<std::int64_t> img_ids_;         // [1024*4]
+    std::vector<float> bn_mean_, bn_std_;       // [128]
+    std::vector<float> timesteps_;              // [4]
+    std::vector<float> sigmas_;                 // [5]
+    std::mutex mu_;
+    bool loaded_ = false;
+};
+
+}  // namespace flm::flux2
+
+#endif  // FLM_COMMON_FLUX2_ENGINE_HPP
