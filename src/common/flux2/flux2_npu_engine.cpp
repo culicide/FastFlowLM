@@ -12,6 +12,7 @@
 #include <optional>
 #include <tuple>
 #include <unordered_map>
+#include <unistd.h>
 
 #include "npu_utils/npu_utils.hpp"
 #include "AttentionRumtimeSequence.hpp"
@@ -70,11 +71,20 @@ void pack_w(uint8_t* dst, const bf16* w, int N, int K) {
 struct GemmApp {
     npu_app app;
     bfp16_gemm::call_t call;
+    // Persistent BOs: sizes are fully determined by the app key (R,K,N), so
+    // create/destroy per call was pure XRT overhead (~30 ms/step measured).
+    using BOU8 = decltype(std::declval<npu_app&>().create_bo_buffer<uint8_t>(0));
+    using BOU16 = decltype(std::declval<npu_app&>().create_bo_buffer<bf16>(0));
+    std::optional<BOU8> bx, bw;
+    std::optional<BOU16> by;
     GemmApp(npu_app_manager* mgr, int R, int K, int N, bool stream)
         : app(mgr->create_app()), call{static_cast<uint32_t>(R), static_cast<uint32_t>(K / 128),
                                        static_cast<uint32_t>(N / 1024), static_cast<uint32_t>(N), 0} {
         call.stream = stream;
         bfp16_gemm::gen_gemm(app.seq(), call);
+        bx.emplace(app.create_bo_buffer<uint8_t>(bfp16_gemm::x_bytes(R * 256, K)));
+        bw.emplace(app.create_bo_buffer<uint8_t>(bfp16_gemm::w_bytes(N, K)));
+        by.emplace(app.create_bo_buffer<bf16>(static_cast<size_t>(R) * 256 * N));
     }
 };
 
@@ -89,6 +99,7 @@ struct Engine {
     npu_app_manager* gm = nullptr;
     npu_app_manager* am = nullptr;
     std::unordered_map<const float*, WEnt> by_ptr;
+    std::map<std::tuple<const float*, const float*, const float*>, WEnt> fused3;
     std::mutex mu;
     std::map<std::tuple<int, int, int, bool>, std::unique_ptr<GemmApp>> apps;
 
@@ -115,19 +126,22 @@ int env_int(const char* n, int d) {
 }
 
 void lazy_init() {
-    if (!(env_int("FLM_FLUX2_NPU", 0) == 1)) return;
     const char* gx = std::getenv("FLM_FLUX2_NPU_GEMM_XCLBIN");
-    const char* ax = std::getenv("FLM_FLUX2_NPU_ATTN_XCLBIN");
-    if (!gx || !ax) {
-        std::fprintf(stderr, "flux2_npu: FLM_FLUX2_NPU_GEMM_XCLBIN/ATTN_XCLBIN required\n");
+    // Auto-detect when unset: NPU is on if accel0 exists and a gemm xclbin is given.
+    int want = env_int("FLM_FLUX2_NPU", -1);
+    if (want < 0) want = (gx && ::access("/dev/accel/accel0", F_OK) == 0) ? 1 : 0;
+    if (want != 1) return;
+    if (!gx) {
+        std::fprintf(stderr, "flux2_npu: FLM_FLUX2_NPU_GEMM_XCLBIN required\n");
         return;
     }
+    const char* ax = std::getenv("FLM_FLUX2_NPU_ATTN_XCLBIN");  // optional: attn kernel is opt-in
     try {
         g_eng = new Engine();
         g_eng->gm = g_eng->mgr.register_xclbin(gx);
-        g_eng->am = g_eng->mgr.register_xclbin(ax);
+        if (ax) g_eng->am = g_eng->mgr.register_xclbin(ax);
         g_init_ok = true;
-        std::fprintf(stderr, "flux2_npu: engine active (gemm=%s attn=%s)\n", gx, ax);
+        std::fprintf(stderr, "flux2_npu: engine active (gemm=%s attn=%s)\n", gx, ax ? ax : "cpu");
     } catch (const std::exception& e) {
         std::fprintf(stderr, "flux2_npu: init failed: %s\n", e.what());
         g_eng = nullptr;
@@ -164,15 +178,7 @@ void flux2_npu_register_weight(const std::string& name, const float* w, int N, i
     (void)name;
 }
 
-bool flux2_npu_gemm(const float* A, int M, const float* W, int N, int K, float* out) {
-    if (!g_init_ok) return false;
-    WEnt* ent = nullptr;
-    {
-        std::lock_guard<std::mutex> lk(g_eng->mu);
-        auto it = g_eng->by_ptr.find(W);
-        if (it == g_eng->by_ptr.end()) return false;
-        ent = &it->second;
-    }
+bool gemm_core(const WEnt& ent, const float* A, int M, int N, int K, float* out) {
     if (M < 256) return false;  // tiny GEMMs stay on CPU
     const int m_pad = (M + 255) / 256 * 256;
     const int kc = K / 128;
@@ -226,35 +232,89 @@ bool flux2_npu_gemm(const float* A, int M, const float* W, int N, int K, float* 
                                        (size_t)rows * (kc * 128) * 9 / 8);
         for (auto [n0, n] : nchunks) {
             GemmApp* ga = g_eng->get_app(R, K, n, stream);
-            auto bx = ga->app.create_bo_buffer<uint8_t>(xbytes);
-            auto bw = ga->app.create_bo_buffer<uint8_t>(w_nb_bytes * (n / 1024));
-            auto by = ga->app.create_bo_buffer<bf16>(static_cast<size_t>(rows) * n);
-            std::memcpy(bx.data(), xchunk, xbytes);
+            auto* bx = &*ga->bx;
+            auto* bw = &*ga->bw;
+            auto* by = &*ga->by;
+            std::memcpy(bx->data(), xchunk, xbytes);
             // packed layout is contiguous per nb block: slice [n0/1024, (n0+n)/1024)
-            std::memcpy(bw.data(), ent->packed.data() + w_nb_bytes * (n0 / 1024), bw.size());
-            std::fill(by.data(), by.data() + by.size(), bf16{0});
-            bx.sync_to_device();
-            bw.sync_to_device();
-            by.sync_to_device();
-            auto run = ga->app.create_run(by, bx, bw);
+            std::memcpy(bw->data(), ent.packed.data() + w_nb_bytes * (n0 / 1024), bw->size());
+            std::fill(by->data(), by->data() + static_cast<size_t>(rows) * n, bf16{0});
+            bx->sync_to_device();
+            bw->sync_to_device();
+            by->sync_to_device();
+            auto run = ga->app.create_run(*by, *bx, *bw);
             run.start();
             if (run.wait(std::chrono::milliseconds(30000)) != ERT_CMD_STATE_COMPLETED) {
                 std::fprintf(stderr, "flux2_npu: gemm run failed (M=%d N=%d K=%d)\n", M, N, K);
                 return false;
             }
-            by.sync_from_device();
+            by->sync_from_device();
             const int rreal = std::min(rows, M - r0);
 #pragma omp parallel for schedule(static)
             for (int r = 0; r < rreal; ++r)
                 for (int c = 0; c < n; ++c)
-                    out[static_cast<size_t>(r0 + r) * N + n0 + c] = bf2f(by[static_cast<size_t>(r) * n + c]);
+                    out[static_cast<size_t>(r0 + r) * N + n0 + c] = bf2f(by->data()[static_cast<size_t>(r) * n + c]);
         }
     }
     return true;
 }
 
+
+
+bool flux2_npu_gemm(const float* A, int M, const float* W, int N, int K, float* out) {
+    if (!g_init_ok) return false;
+    WEnt* ent = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_eng->mu);
+        auto it = g_eng->by_ptr.find(W);
+        if (it == g_eng->by_ptr.end()) return false;
+        ent = &it->second;
+    }
+    return gemm_core(*ent, A, M, N, K, out);
+}
+
+bool flux2_npu_gemm_fused3(const float* A, int M, const float* W1, const float* W2, const float* W3,
+                           int N, int K, float* o1, float* o2, float* o3) {
+    if (!g_init_ok) return false;
+    const WEnt* fe = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_eng->mu);
+        auto i1 = g_eng->by_ptr.find(W1), i2 = g_eng->by_ptr.find(W2), i3 = g_eng->by_ptr.find(W3);
+        if (i1 == g_eng->by_ptr.end() || i2 == g_eng->by_ptr.end() || i3 == g_eng->by_ptr.end())
+            return false;
+        if (i1->second.K != K || i2->second.K != K || i3->second.K != K) return false;
+        if (i1->second.N != N || i2->second.N != N || i3->second.N != N) return false;
+        auto key = std::make_tuple(W1, W2, W3);
+        auto fit = g_eng->fused3.find(key);
+        if (fit == g_eng->fused3.end()) {
+            // packed layout is contiguous per 1024-row block: plain concatenation
+            WEnt f;
+            f.N = 3 * N;
+            f.K = K;
+            f.packed.reserve(i1->second.packed.size() + i2->second.packed.size() +
+                             i3->second.packed.size());
+            for (const WEnt* e : {&i1->second, &i2->second, &i3->second})
+                f.packed.insert(f.packed.end(), e->packed.begin(), e->packed.end());
+            fit = g_eng->fused3.emplace(key, std::move(f)).first;
+            std::fprintf(stderr, "flux2_npu: fused qkv N=%d K=%d (1 GEMM for 3 projections)\n", 3 * N, K);
+        }
+        fe = &fit->second;  // std::map: pointer-stable
+    }
+    static std::vector<float> tmp;
+    tmp.resize(static_cast<size_t>(M) * 3 * N);
+    if (!gemm_core(*fe, A, M, 3 * N, K, tmp.data())) return false;
+#pragma omp parallel for schedule(static)
+    for (int r = 0; r < M; r++) {
+        const float* src = tmp.data() + static_cast<size_t>(r) * 3 * N;
+        std::memcpy(o1 + static_cast<size_t>(r) * N, src, N * sizeof(float));
+        std::memcpy(o2 + static_cast<size_t>(r) * N, src + N, N * sizeof(float));
+        std::memcpy(o3 + static_cast<size_t>(r) * N, src + 2 * N, N * sizeof(float));
+    }
+    return true;
+}
+
 bool flux2_npu_attention(float* out, const float* q, const float* k, const float* v, int S) {
-    if (!g_init_ok || S != 1536) return false;
+    if (!g_init_ok || !g_eng->am || S != 1536) return false;
     const int dim = kHeads * kDH;
     using APP = decltype(std::declval<npu_app_manager&>().create_app());
     using BOB = decltype(std::declval<APP&>().create_bo_buffer<bf16>(std::size_t{}));

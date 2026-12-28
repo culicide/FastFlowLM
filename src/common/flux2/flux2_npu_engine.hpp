@@ -21,6 +21,12 @@ void flux2_npu_register_weight(const std::string& name, const float* w, int N, i
 /// returns false (nothing written) otherwise.
 bool flux2_npu_gemm(const float* A, int M, const float* W, int N, int K, float* out);
 
+/// Fused qkv-style projection: one GEMM over the concatenation of three
+/// same-K weights sharing activation A (3x fewer XRT dispatches). Outputs
+/// o1/o2/o3 are [M,N] each. Falls back (false) if any weight is unregistered.
+bool flux2_npu_gemm_fused3(const float* A, int M, const float* W1, const float* W2, const float* W3,
+                           int N, int K, float* o1, float* o2, float* o3);
+
 /// joint attention [S,24x128] token-major, non causal, scale 1/sqrt(128).
 /// q/k/v fp32 [S,3072]; out fp32 [S,3072]. S must be 1536.
 bool flux2_npu_attention(float* out, const float* q, const float* k, const float* v, int S);

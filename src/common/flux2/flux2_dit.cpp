@@ -14,6 +14,7 @@
 #ifdef FLM_FLUX2_NPU
 #include "flux2_npu_engine.hpp"
 #endif
+#include "flux2_attn_fast.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -93,12 +94,11 @@ void f32_to_bf16(const float* src, std::uint16_t* dst, std::size_t n) {
 // context_embedder / proj_out (img_in / txt_in / final_layer) in bf16.
 static int g_bfp16 = 0;
 static int g_bfp16_keep_io = 0;
-// WP3.4 hybrid: double-stream blocks stay on CPU AVX-512 (their joint attention
-// error propagates 1:1 to the output, unlike single blocks where the gated
-// residual attenuates it); single blocks run on the NPU. FLM_FLUX2_NPU_HYBRID=1.
-static int g_npu_hybrid = 0;
-static int g_npu_off = 0;  // set while a CPU-only region runs
-static int g_npu_no_attn = 0;  // FLM_FLUX2_NPU_NOATTN=1: GEMMs on NPU, attention on CPU
+// WP3.4 default: GEMMs on the NPU, attention on the CPU AVX-512 fast path
+// (the NPU attention kernel quantizes scores to bf16: cos 0.99963 in double
+// blocks, which propagates 1:1 and costs ~10 dB of PSNR over 4 steps).
+// FLM_FLUX2_NPU_ATTNKERNEL=1 opts back into the NPU attention xclbin.
+static int g_npu_attn_kernel = 0;
 
 static void bfp16_quant(float* x, std::size_t n) {
     for (std::size_t b = 0; b + 8 <= n; b += 8) {
@@ -135,7 +135,7 @@ void linear_f(std::vector<float>& out, int M, int N, int K, const float* A, cons
               bool exempt = false) {
     out.resize(static_cast<std::size_t>(M) * N);
 #ifdef FLM_FLUX2_NPU
-    if (!g_npu_off && flux2_npu_active() && flux2_npu_gemm(A, M, W, N, K, out.data())) return;  // bf16-grid out
+    if (flux2_npu_active() && flux2_npu_gemm(A, M, W, N, K, out.data())) return;  // bf16-grid out
 #endif
     if (g_bfp16 && !(exempt && g_bfp16_keep_io)) {
         std::vector<float> aq(A, A + static_cast<std::size_t>(M) * K);
@@ -145,6 +145,24 @@ void linear_f(std::vector<float>& out, int M, int N, int K, const float* A, cons
         gemm_at(out.data(), M, N, K, A, W);
     }
     rbf_inplace(out.data(), out.size());
+}
+
+/// Fused qkv projection: one NPU GEMM over [W1;W2;W3] (N=3*3072=9216) when the
+/// engine is active — 3x fewer XRT dispatches; falls back to 3x linear_f.
+void linear_f_qkv(std::vector<float>& o1, std::vector<float>& o2, std::vector<float>& o3, int M,
+                  int N, int K, const float* A, const float* W1, const float* W2, const float* W3) {
+#ifdef FLM_FLUX2_NPU
+    if (flux2_npu_active()) {
+        const size_t n = static_cast<size_t>(M) * N;
+        o1.resize(n);
+        o2.resize(n);
+        o3.resize(n);
+        if (flux2_npu_gemm_fused3(A, M, W1, W2, W3, N, K, o1.data(), o2.data(), o3.data())) return;
+    }
+#endif
+    linear_f(o1, M, N, K, A, W1);
+    linear_f(o2, M, N, K, A, W2);
+    linear_f(o3, M, N, K, A, W3);
 }
 
 /// LayerNorm (no affine) over rows of C, eps, bf16-rounded output.
@@ -205,9 +223,10 @@ void swiglu(const float* in, int M, int H, std::vector<float>& out) {
 /// q,k,v: [S, 3072] token-major (heads interleaved). out: [S, 3072].
 void joint_attention(float* out, const float* q, const float* k, const float* v, int S) {
 #ifdef FLM_FLUX2_NPU
-    if (!g_npu_off && !g_npu_no_attn && flux2_npu_active() && flux2_npu_attention(out, q, k, v, S)) return;
+    if (g_npu_attn_kernel && flux2_npu_active() && flux2_npu_attention(out, q, k, v, S)) return;
 #endif
     const float scale = 1.0f / std::sqrt(static_cast<float>(D::kHeadDim));
+    if (attention_fast(out, q, k, v, S, D::kHeads, D::kHeadDim, scale)) return;
     std::vector<float> qh(static_cast<std::size_t>(S) * D::kHeadDim),
         kh(static_cast<std::size_t>(S) * D::kHeadDim),
         vt(static_cast<std::size_t>(D::kHeadDim) * S),
@@ -313,8 +332,7 @@ void DitModel::load(const std::string& dir) {
     mf >> man;
     if (const char* e = std::getenv("FLM_FLUX2_BFP16"); e && *e == '1') g_bfp16 = 1;
     if (const char* e = std::getenv("FLM_FLUX2_BFP16_KEEP_IO"); e && *e == '1') g_bfp16_keep_io = 1;
-    if (const char* e = std::getenv("FLM_FLUX2_NPU_HYBRID"); e && *e == '1') g_npu_hybrid = 1;
-    if (const char* e = std::getenv("FLM_FLUX2_NPU_NOATTN"); e && *e == '1') g_npu_no_attn = 1;
+    if (const char* e = std::getenv("FLM_FLUX2_NPU_ATTNKERNEL"); e && *e == '1') g_npu_attn_kernel = 1;
     const std::string dt = man["dtype"].get<std::string>();
     if (dt != "bf16" && dt != "bfp16")  // bfp16 = values pre-rounded to the grid, stored as bf16 bits
         throw std::runtime_error("flux2_dit: manifest dtype must be bf16 or bfp16");
@@ -399,7 +417,6 @@ void DitModel::step(const std::uint16_t* latents, const std::uint16_t* prompt_em
     std::vector<float> a, b, c, d, e, f, g;
 
     // ---- 5. double-stream blocks
-    g_npu_off = g_npu_hybrid;  // hybrid: double blocks on CPU (see WP3.4)
     for (int blk = 0; blk < D::kDoubleBlocks; ++blk) {
         const std::string p = "transformer_blocks." + std::to_string(blk) + ".";
         const float* mi = mod_img.data();  // sets: [msa, mlp] of (shift,scale,gate)
@@ -411,12 +428,11 @@ void DitModel::step(const std::uint16_t* latents, const std::uint16_t* prompt_em
         modulate(b.data(), D::kTxtLen, D::kDim, mt + D::kDim, mt);            // c_scale_msa, c_shift_msa
         // qkv (img side: to_q/k/v ; txt side: add_q/k_proj, add_v_proj)
         std::vector<float> qi, ki, vi, qt, kt, vt;
-        linear_f(qi, D::kImgLen, D::kDim, D::kDim, a.data(), W(w, p + "attn.to_q.weight"));
-        linear_f(ki, D::kImgLen, D::kDim, D::kDim, a.data(), W(w, p + "attn.to_k.weight"));
-        linear_f(vi, D::kImgLen, D::kDim, D::kDim, a.data(), W(w, p + "attn.to_v.weight"));
-        linear_f(qt, D::kTxtLen, D::kDim, D::kDim, b.data(), W(w, p + "attn.add_q_proj.weight"));
-        linear_f(kt, D::kTxtLen, D::kDim, D::kDim, b.data(), W(w, p + "attn.add_k_proj.weight"));
-        linear_f(vt, D::kTxtLen, D::kDim, D::kDim, b.data(), W(w, p + "attn.add_v_proj.weight"));
+        linear_f_qkv(qi, ki, vi, D::kImgLen, D::kDim, D::kDim, a.data(), W(w, p + "attn.to_q.weight"),
+                     W(w, p + "attn.to_k.weight"), W(w, p + "attn.to_v.weight"));
+        linear_f_qkv(qt, kt, vt, D::kTxtLen, D::kDim, D::kDim, b.data(),
+                     W(w, p + "attn.add_q_proj.weight"), W(w, p + "attn.add_k_proj.weight"),
+                     W(w, p + "attn.add_v_proj.weight"));
         // QK RMSNorm BEFORE RoPE
         rmsnorm_heads(qi.data(), D::kImgLen * D::kHeads, W(w, p + "attn.norm_q.weight"), D::kEps);
         rmsnorm_heads(ki.data(), D::kImgLen * D::kHeads, W(w, p + "attn.norm_k.weight"), D::kEps);
@@ -468,7 +484,6 @@ void DitModel::step(const std::uint16_t* latents, const std::uint16_t* prompt_em
     std::vector<float> x(D::kSeqLen * D::kDim);
     std::memcpy(x.data(), txt.data(), txt.size() * sizeof(float));
     std::memcpy(x.data() + static_cast<std::size_t>(D::kTxtLen) * D::kDim, img.data(), img.size() * sizeof(float));
-    g_npu_off = 0;
     for (int blk = 0; blk < D::kSingleBlocks; ++blk) {
         const std::string p = "single_transformer_blocks." + std::to_string(blk) + ".";
         const float* ms = mod_single.data();  // (shift, scale, gate)
