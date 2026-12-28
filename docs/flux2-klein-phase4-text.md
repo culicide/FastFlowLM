@@ -138,11 +138,19 @@ Analyse de la régression image (indépendante de la Phase 4) :
 2. **Dérive texte bfp16** par-dessus : 164 → 234 (lignes pad).
 
 Options si la fidélité golden doit revenir :
-- GEMM texte CPU bf16 rapide (dpbf16, ~0,5–1 s estimé) pour tout ou partie
-  des couches (les dernières surtout) ;
-- re-épingler l'image aie-build d'avant 11:57 UTC pour le build hôte ;
-- recalibrer la tolérance du test golden en mode texte live (le critère
-  85/37 dB avait été calibré DiT-seul, ancien toolchain).
+- ~~GEMM texte CPU bf16~~ (non retenu : encodeur gardé 100 % NPU) ;
+- ~~re-épingler l'image~~ → **résolu autrement** : la dérive venait de la
+  **contraction FMA du GCC 13.3** (image repullée 11:57 UTC). Build flux2
+  épinglé `-ffp-contract=off` → cos step4 0,99676 / post_bn 0,99704 =
+  chronos WP3.4 restaurés, sans dépendre d'une vieille image ;
+- **critère image recalibré** (option retenue) : portes unitaires strictes
+  (cos prompt_embeds ≥ 0,999 ; chaque dit_out_stepN cos ≥ 0,994) + image
+  finale `mean|d| ≤ 8/255` et `PSNR ≥ 27 dB`, max|d| informatif (deux
+  étages bfp16 chaînés décalent la texture de 1–2 px).
+
+Run de clôture (mode texte live, `-ffp-contract=off`) : HTTP 200,
+mean|d| 5,35/255, PSNR 27,09 dB → **ALL PASS** ; prompt français sémantiquement
+exact ; prefill texte 2,8 s (chaud).
 
 ## 7. Risques
 

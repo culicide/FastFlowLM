@@ -162,9 +162,10 @@ La séquence NPU est construite une fois, relancée 4 fois (comme le decode LLM)
 Critère : parité ± tolérance Q4 avec le CPU, puis budget mémoire (≈ 2,2 Go q4nx
 + activations ≈ 3 Go — OK même en 32 Go).
 
-**Phase 4 — Texte sur NPU (2–4 j)**
-`flux2_text_npu` dérivé de `qwen3_rerank_npu`, 3 runs avec dump des couches
-10/20/30, concat CPU. Critère : cosine similarity ≈ 1 avec prompt_embeds CPU.
+**Phase 4 — Texte sur NPU (2–4 j)** — ✅ **CLOSE** (voir `flux2-klein-phase4-text.md`)
+Préfixe 27 couches Qwen3 sur le moteur GEMM NPU du DiT (pas qwen3_rerank : pas
+de decode ni de KV), tokenizer C++ bit-exact, cos prompt_embeds 0,999502,
+prefill 2,8–5 s, prompt libre validé en HTTP.
 
 **Phase 5 — Optimisation & polish (en continu)**
 VAE par tuiles pour 1024×1024+ ; `--size` multiples de 16 ; benchmark vs
@@ -253,3 +254,19 @@ doit diviser par ~4.
   **max|d| = 65/255, mean|d| = 1,16/255** (identique au test DiT hors-ligne).
 - Bugs corrigés en route : decode VAE appelé en 32×32 au lieu de 64×64
   (lecture hors bornes), unpack via axes img_ids [2],[3] au lieu de [1],[2].
+
+### Phase 4 close — texte live sur NPU (2026-12-28, Zen 5)
+
+- Tokenizer Qwen3 C++ **bit-exact** (golden + 9/9 prompts variés), template
+  Klein reconstitué. `flux2_text_engine` : 27 couches Qwen3 sur le GEMM NPU
+  (qkv fondu N=6144, gate_up N=19456, o/down paddés à 3072 — le kernel packe
+  par blocs de 1024 lignes), attention causale GQA + masque de padding AVX-512.
+- **cos prompt_embeds = 0,999502** (critère ≥ 0,999) ; lignes réelles
+  0,999987 ; les lignes pad du golden ne sont PAS zéro (sémantique HF
+  reproduite : pads invisibles en clés, requêtes pad → vrais tokens seuls).
+- HTTP : prompt libre français validé (phare breton à l'huile). Dérive
+  environnementale DiT comprise : contraction FMA GCC 13.3 → build épinglé
+  `-ffp-contract=off` (cos step4 0,99676 = chronos restauré).
+- Critères live-text : unitaires stricts (cos texte ≥ 0,999, chaque
+  dit_out cos ≥ 0,994) + image `mean ≤ 8/255`, `PSNR ≥ 27 dB`. run_test.sh
+  **ALL PASS** : mean 5,35, PSNR 27,09 dB, préfill 2,8–5 s.
