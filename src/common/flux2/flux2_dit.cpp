@@ -1,0 +1,452 @@
+/*!
+ * Copyright (c) 2026 Xcsi.
+ * \file flux2_dit.cpp
+ * \brief FLUX.2 [klein] DiT forward on CPU (bf16-grid fp32 math).
+ *
+ * Semantics copied from diffusers transformer_flux2.py (Flux2AttnProcessor,
+ * Flux2ParallelSelfAttnProcessor, Flux2Modulation, Flux2PosEmbed) — verified
+ * line by line against the pinned reference. QK-RMSNorm is applied BEFORE
+ * RoPE; joint attention order is [txt | img]; modulation is computed once and
+ * shared by all blocks (Klein). Padded text tokens keep v == 0 naturally
+ * because every projection is bias-free and the padded prompt rows are zero.
+ */
+#include "flux2_dit.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstring>
+#include <fstream>
+#include <functional>
+#include <limits>
+#include <stdexcept>
+#include <thread>
+
+#include <nlohmann/json.hpp>
+
+#include "flux2_vae.hpp"  // gemm_at, bf16_bits_to_f32
+
+namespace flm::flux2 {
+namespace {
+
+using D = DitDims;
+
+/// Run fn(i) for i in [0, n) on hardware threads (chunked, no OpenMP).
+void parallel_for(int n, const std::function<void(int)>& fn) {
+    unsigned hw = std::thread::hardware_concurrency();
+    if (hw <= 1 || n <= 1) {
+        for (int i = 0; i < n; ++i) fn(i);
+        return;
+    }
+    const int nt = static_cast<int>(std::min<unsigned>(hw, static_cast<unsigned>(n)));
+    std::vector<std::thread> threads;
+    threads.reserve(nt);
+    for (int t = 0; t < nt; ++t) {
+        threads.emplace_back([&, t] {
+            for (int i = t; i < n; i += nt) fn(i);
+        });
+    }
+    for (auto& th : threads) th.join();
+}
+
+/// Round-to-nearest-even fp32 -> bf16 grid (value kept in fp32).
+inline float rbf(float f) {
+    std::uint32_t u;
+    std::memcpy(&u, &f, sizeof(u));
+    if ((u & 0x7F800000u) == 0x7F800000u) return f;  // inf/nan passthrough
+    const std::uint32_t bias = ((u >> 16) & 1u) + 0x7FFFu;
+    const std::uint32_t r = (u + bias) & 0xFFFF0000u;
+    float out;
+    std::memcpy(&out, &r, sizeof(out));
+    return out;
+}
+
+void rbf_inplace(float* x, std::size_t n) {
+    const int parts = static_cast<int>(n / 65536 + 1);
+    parallel_for(parts, [&](int part) {
+        const std::size_t lo = static_cast<std::size_t>(part) * 65536;
+        const std::size_t hi = std::min(n, lo + 65536);
+        for (std::size_t i = lo; i < hi; ++i) x[i] = rbf(x[i]);
+    });
+}
+
+/// bf16 bits -> fp32 values into dst.
+void bf16_to_f32(const std::uint16_t* src, float* dst, std::size_t n) {
+    for (std::size_t i = 0; i < n; ++i) dst[i] = bf16_bits_to_f32(src[i]);
+}
+
+void f32_to_bf16(const float* src, std::uint16_t* dst, std::size_t n) {
+    for (std::size_t i = 0; i < n; ++i) {
+        const std::uint32_t u = std::bit_cast<std::uint32_t>(rbf(src[i]));
+        dst[i] = static_cast<std::uint16_t>(u >> 16);
+    }
+}
+
+/// Linear: out[M,N] = bf16grid(A[M,K] * W[N,K]^T). W row-major [N,K].
+void linear_f(std::vector<float>& out, int M, int N, int K, const float* A, const float* W) {
+    out.resize(static_cast<std::size_t>(M) * N);
+    gemm_at(out.data(), M, N, K, A, W);
+    rbf_inplace(out.data(), out.size());
+}
+
+/// LayerNorm (no affine) over rows of C, eps, bf16-rounded output.
+void layer_norm_rows(float* x, int rows, int C, float eps) {
+    parallel_for(rows, [&](int r) {
+        float* row = x + static_cast<std::size_t>(r) * C;
+        double sum = 0.0, sq = 0.0;
+        for (int c = 0; c < C; ++c) { sum += row[c]; sq += static_cast<double>(row[c]) * row[c]; }
+        const float mean = static_cast<float>(sum / C);
+        const float var = static_cast<float>(sq / C - static_cast<double>(mean) * mean);
+        const float inv = 1.0f / std::sqrt(var + eps);
+        for (int c = 0; c < C; ++c) row[c] = rbf((row[c] - mean) * inv);
+    });
+}
+
+/// RMSNorm over rows of 128 (per attention head), affine weight w[128].
+void rmsnorm_heads(float* x, int rows, const float* w, float eps) {
+    parallel_for(rows, [&](int r) {
+        float* row = x + static_cast<std::size_t>(r) * D::kHeadDim;
+        double sq = 0.0;
+        for (int c = 0; c < D::kHeadDim; ++c) sq += static_cast<double>(row[c]) * row[c];
+        const float inv = 1.0f / std::sqrt(static_cast<float>(sq / D::kHeadDim) + eps);
+        for (int c = 0; c < D::kHeadDim; ++c) row[c] = rbf(row[c] * inv * w[c]);
+    });
+}
+
+/// AdaLN modulation: x = bf16(x * (1 + scale) + shift), rows x C, mod[C].
+void modulate(float* x, int rows, int C, const float* scale, const float* shift) {
+    parallel_for(rows, [&](int r) {
+        float* row = x + static_cast<std::size_t>(r) * C;
+        for (int c = 0; c < C; ++c) row[c] = rbf(row[c] * (1.0f + scale[c]) + shift[c]);
+    });
+}
+
+/// x += bf16(gate * y) elementwise (gate broadcast over rows: gate[C]).
+void add_gated(float* x, int rows, int C, const float* gate, const float* y) {
+    parallel_for(rows, [&](int r) {
+        float* row = x + static_cast<std::size_t>(r) * C;
+        for (int c = 0; c < C; ++c) row[c] = rbf(row[c] + gate[c] * y[static_cast<std::size_t>(r) * C + c]);
+    });
+}
+
+/// SwiGLU over fused [M, 2*H] rows: out[M,H] = bf16(silu(first) * second).
+void swiglu(const float* in, int M, int H, std::vector<float>& out) {
+    out.resize(static_cast<std::size_t>(M) * H);
+    for (int m = 0; m < M; ++m) {
+        const float* g = in + static_cast<std::size_t>(m) * 2 * H;
+        const float* u = g + H;
+        float* o = out.data() + static_cast<std::size_t>(m) * H;
+        for (int h = 0; h < H; ++h) {
+            const float gate = g[h];
+            o[h] = rbf(gate / (1.0f + std::exp(-gate)) * u[h]);
+        }
+    }
+}
+
+/// Joint non-causal attention over S tokens, 24 heads of 128.
+/// q,k,v: [S, 3072] token-major (heads interleaved). out: [S, 3072].
+void joint_attention(float* out, const float* q, const float* k, const float* v, int S) {
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D::kHeadDim));
+    std::vector<float> qh(static_cast<std::size_t>(S) * D::kHeadDim),
+        kh(static_cast<std::size_t>(S) * D::kHeadDim),
+        vt(static_cast<std::size_t>(D::kHeadDim) * S),
+        scores(static_cast<std::size_t>(S) * S),
+        oh(static_cast<std::size_t>(S) * D::kHeadDim);
+    for (int h = 0; h < D::kHeads; ++h) {
+        const int off = h * D::kHeadDim;
+        for (int s = 0; s < S; ++s) {
+            const float* src_q = q + static_cast<std::size_t>(s) * D::kDim + off;
+            std::memcpy(qh.data() + static_cast<std::size_t>(s) * D::kHeadDim, src_q,
+                        D::kHeadDim * sizeof(float));
+            std::memcpy(kh.data() + static_cast<std::size_t>(s) * D::kHeadDim,
+                        k + static_cast<std::size_t>(s) * D::kDim + off, D::kHeadDim * sizeof(float));
+            for (int d = 0; d < D::kHeadDim; ++d)
+                vt[static_cast<std::size_t>(d) * S + s] = v[static_cast<std::size_t>(s) * D::kDim + off + d];
+        }
+        gemm_at(scores.data(), S, S, D::kHeadDim, qh.data(), kh.data());
+        // torch CPU SDPA upcasts the whole attention to fp32 (no bf16 rounding
+        // of scores or probs) and rounds only the final output — match that.
+        // softmax(scores * scale) in fp32
+        for (int s = 0; s < S; ++s) {
+            float* row = scores.data() + static_cast<std::size_t>(s) * S;
+            float mx = -std::numeric_limits<float>::infinity();
+            for (int j = 0; j < S; ++j) mx = std::max(mx, row[j]);
+            double sum = 0.0;
+            for (int j = 0; j < S; ++j) { row[j] = std::exp((row[j] - mx) * scale); sum += row[j]; }
+            const float inv = static_cast<float>(1.0 / sum);
+            for (int j = 0; j < S; ++j) row[j] = row[j] * inv;
+        }
+        gemm_at(oh.data(), S, D::kHeadDim, S, scores.data(), vt.data());
+        for (int s = 0; s < S; ++s)
+            std::memcpy(out + static_cast<std::size_t>(s) * D::kDim + off,
+                        oh.data() + static_cast<std::size_t>(s) * D::kHeadDim,
+                        D::kHeadDim * sizeof(float));
+    }
+}
+
+/// RoPE (use_real, interleave pairs): x[S,3072] with cos/sin tables [S,128].
+void rope_apply(float* x, int S, const float* cos_t, const float* sin_t) {
+    for (int s = 0; s < S; ++s) {
+        float* row = x + static_cast<std::size_t>(s) * D::kDim;
+        const float* cs = cos_t + static_cast<std::size_t>(s) * D::kHeadDim;
+        const float* sn = sin_t + static_cast<std::size_t>(s) * D::kHeadDim;
+        for (int c = 0; c < D::kDim; c += 2) {
+            const int d = c % D::kHeadDim;  // head-local dim
+            const float x0 = row[c], x1 = row[c + 1];
+            row[c] = rbf(x0 * cs[d] - x1 * sn[d]);
+            row[c + 1] = rbf(x1 * cs[d + 1] + x0 * sn[d + 1]);
+        }
+    }
+}
+
+/// Flux2PosEmbed over 4 axes of 32 (theta 2000), f64 like torch CPU.
+void build_rope(const std::int64_t* txt_ids, const std::int64_t* img_ids,
+                float* cos_t, float* sin_t) {
+    double freq[16];
+    for (int j = 0; j < 16; ++j) freq[j] = 1.0 / std::pow(D::kRopeTheta, (2.0 * j) / 32.0);
+    for (int s = 0; s < D::kSeqLen; ++s) {
+        const std::int64_t* ids = (s < D::kTxtLen) ? txt_ids + static_cast<std::size_t>(s) * 4
+                                                   : img_ids + static_cast<std::size_t>(s - D::kTxtLen) * 4;
+        for (int a = 0; a < 4; ++a) {
+            const double pos = static_cast<double>(ids[a]);
+            for (int j = 0; j < 16; ++j) {
+                const double f = pos * freq[j];
+                const float c = static_cast<float>(std::cos(f));
+                const float sn = static_cast<float>(std::sin(f));
+                const int base = a * 32 + 2 * j;
+                cos_t[static_cast<std::size_t>(s) * D::kHeadDim + base] = c;
+                cos_t[static_cast<std::size_t>(s) * D::kHeadDim + base + 1] = c;
+                sin_t[static_cast<std::size_t>(s) * D::kHeadDim + base] = sn;
+                sin_t[static_cast<std::size_t>(s) * D::kHeadDim + base + 1] = sn;
+            }
+        }
+    }
+}
+
+const float* W(const std::map<std::string, std::vector<float>>& w, const std::string& n) {
+    auto it = w.find(n);
+    if (it == w.end()) throw std::runtime_error("flux2_dit: missing weight " + n);
+    return it->second.data();
+}
+
+void dump_dbg(const std::string& dir, const char* name, const std::vector<float>& v) {
+    if (dir.empty()) return;
+    std::ofstream f(dir + "/" + name + ".bin", std::ios::binary);
+    f.write(reinterpret_cast<const char*>(v.data()), v.size() * sizeof(float));
+}
+
+}  // namespace
+
+void DitModel::load(const std::string& dir) {
+    std::ifstream mf(dir + "/manifest.json");
+    if (!mf) throw std::runtime_error("flux2_dit: no manifest.json in " + dir);
+    nlohmann::json man;
+    mf >> man;
+    if (man["dtype"].get<std::string>() != "bf16")
+        throw std::runtime_error("flux2_dit: manifest dtype must be bf16");
+    std::ifstream wf(dir + "/weights.bin", std::ios::binary);
+    if (!wf) throw std::runtime_error("flux2_dit: no weights.bin in " + dir);
+    for (auto& [name, info] : man["tensors"].items()) {
+        const auto off = info["offset"].get<std::int64_t>();
+        std::int64_t numel = 1;
+        for (auto s : info["shape"]) numel *= s.get<std::int64_t>();
+        std::vector<std::uint16_t> raw(numel);
+        wf.seekg(off * 2);
+        wf.read(reinterpret_cast<char*>(raw.data()), numel * 2);
+        auto& dst = w_[name];
+        dst.resize(numel);
+        for (std::int64_t i = 0; i < numel; ++i) dst[i] = bf16_bits_to_f32(raw[i]);
+    }
+    loaded_ = true;
+}
+
+void DitModel::step(const std::uint16_t* latents, const std::uint16_t* prompt_embeds,
+                    const std::int64_t* txt_ids, const std::int64_t* img_ids,
+                    float timestep, std::vector<std::uint16_t>& out) {
+    const auto& w = w_;
+    // ---- 1. timestep embedding (pipeline passes t/1000; model multiplies by 1000)
+    const float t1000 = rbf(rbf(timestep) * 1000.0f);
+    std::vector<float> tproj(256);
+    // torch: exponent = float(-log(10000)) * arange_f32 / 128; freqs = exp(exponent);
+    // args = t_f32 * freqs; cos/sin in f32. Large args (t=1000) are phase-sensitive,
+    // so every step must stay in f32 exactly like torch.
+    const float log10000 = static_cast<float>(std::log(10000.0));
+    for (int i = 0; i < 128; ++i) {
+        const float exponent = -log10000 * static_cast<float>(i) / 128.0f;
+        const float freq = std::exp(exponent);
+        const float args = t1000 * freq;
+        tproj[i] = rbf(std::cos(args));
+        tproj[128 + i] = rbf(std::sin(args));
+    }
+    dump_dbg(debug_dir, "00_tproj", tproj);
+    std::vector<float> temb, temb2;
+    linear_f(temb, 1, D::kDim, 256, tproj.data(), W(w, "time_guidance_embed.timestep_embedder.linear_1.weight"));
+    for (auto& x : temb) x = rbf(x / (1.0f + std::exp(-x)));  // SiLU
+    linear_f(temb2, 1, D::kDim, D::kDim, temb.data(), W(w, "time_guidance_embed.timestep_embedder.linear_2.weight"));
+    temb = std::move(temb2);
+    dump_dbg(debug_dir, "01_temb", temb);
+
+    // ---- 2. shared modulations: mod = Linear(SiLU(temb))
+    std::vector<float> silu_temb(D::kDim);
+    for (int i = 0; i < D::kDim; ++i) silu_temb[i] = rbf(temb[i] / (1.0f + std::exp(-temb[i])));
+    std::vector<float> mod_img, mod_txt, mod_single;
+    linear_f(mod_img, 1, 6 * D::kDim, D::kDim, silu_temb.data(), W(w, "double_stream_modulation_img.linear.weight"));
+    linear_f(mod_txt, 1, 6 * D::kDim, D::kDim, silu_temb.data(), W(w, "double_stream_modulation_txt.linear.weight"));
+    linear_f(mod_single, 1, 3 * D::kDim, D::kDim, silu_temb.data(), W(w, "single_stream_modulation.linear.weight"));
+    dump_dbg(debug_dir, "02_mod_img", mod_img);
+    dump_dbg(debug_dir, "02_mod_txt", mod_txt);
+    dump_dbg(debug_dir, "02_mod_single", mod_single);
+
+    // ---- 3. input projections
+    std::vector<float> img_lat(D::kImgLen * D::kInCh), txt_pe(D::kTxtLen * D::kTxtCh);
+    bf16_to_f32(latents, img_lat.data(), img_lat.size());
+    bf16_to_f32(prompt_embeds, txt_pe.data(), txt_pe.size());
+    std::vector<float> img, txt;
+    linear_f(img, D::kImgLen, D::kDim, D::kInCh, img_lat.data(), W(w, "x_embedder.weight"));
+    linear_f(txt, D::kTxtLen, D::kDim, D::kTxtCh, txt_pe.data(), W(w, "context_embedder.weight"));
+    dump_dbg(debug_dir, "03_img0", img);
+    dump_dbg(debug_dir, "03_txt0", txt);
+
+    // ---- 4. RoPE tables [1536,128]
+    std::vector<float> cos_t(D::kSeqLen * D::kHeadDim), sin_t(D::kSeqLen * D::kHeadDim);
+    build_rope(txt_ids, img_ids, cos_t.data(), sin_t.data());
+    dump_dbg(debug_dir, "04_rope_cos", cos_t);
+    dump_dbg(debug_dir, "04_rope_sin", sin_t);
+
+    // scratch
+    std::vector<float> a, b, c, d, e, f, g;
+
+    // ---- 5. double-stream blocks
+    for (int blk = 0; blk < D::kDoubleBlocks; ++blk) {
+        const std::string p = "transformer_blocks." + std::to_string(blk) + ".";
+        const float* mi = mod_img.data();  // sets: [msa, mlp] of (shift,scale,gate)
+        const float* mt = mod_txt.data();
+        // img stream pre-attn
+        a = img; layer_norm_rows(a.data(), D::kImgLen, D::kDim, D::kEps);
+        modulate(a.data(), D::kImgLen, D::kDim, mi + D::kDim, mi);            // scale_msa, shift_msa
+        b = txt; layer_norm_rows(b.data(), D::kTxtLen, D::kDim, D::kEps);
+        modulate(b.data(), D::kTxtLen, D::kDim, mt + D::kDim, mt);            // c_scale_msa, c_shift_msa
+        // qkv (img side: to_q/k/v ; txt side: add_q/k_proj, add_v_proj)
+        std::vector<float> qi, ki, vi, qt, kt, vt;
+        linear_f(qi, D::kImgLen, D::kDim, D::kDim, a.data(), W(w, p + "attn.to_q.weight"));
+        linear_f(ki, D::kImgLen, D::kDim, D::kDim, a.data(), W(w, p + "attn.to_k.weight"));
+        linear_f(vi, D::kImgLen, D::kDim, D::kDim, a.data(), W(w, p + "attn.to_v.weight"));
+        linear_f(qt, D::kTxtLen, D::kDim, D::kDim, b.data(), W(w, p + "attn.add_q_proj.weight"));
+        linear_f(kt, D::kTxtLen, D::kDim, D::kDim, b.data(), W(w, p + "attn.add_k_proj.weight"));
+        linear_f(vt, D::kTxtLen, D::kDim, D::kDim, b.data(), W(w, p + "attn.add_v_proj.weight"));
+        // QK RMSNorm BEFORE RoPE
+        rmsnorm_heads(qi.data(), D::kImgLen * D::kHeads, W(w, p + "attn.norm_q.weight"), D::kEps);
+        rmsnorm_heads(ki.data(), D::kImgLen * D::kHeads, W(w, p + "attn.norm_k.weight"), D::kEps);
+        rmsnorm_heads(qt.data(), D::kTxtLen * D::kHeads, W(w, p + "attn.norm_added_q.weight"), D::kEps);
+        rmsnorm_heads(kt.data(), D::kTxtLen * D::kHeads, W(w, p + "attn.norm_added_k.weight"), D::kEps);
+        // concat [txt | img]
+        std::vector<float> q(D::kSeqLen * D::kDim), k(D::kSeqLen * D::kDim), v(D::kSeqLen * D::kDim);
+        std::memcpy(q.data(), qt.data(), qt.size() * sizeof(float));
+        std::memcpy(q.data() + static_cast<std::size_t>(D::kTxtLen) * D::kDim, qi.data(), qi.size() * sizeof(float));
+        std::memcpy(k.data(), kt.data(), kt.size() * sizeof(float));
+        std::memcpy(k.data() + static_cast<std::size_t>(D::kTxtLen) * D::kDim, ki.data(), ki.size() * sizeof(float));
+        std::memcpy(v.data(), vt.data(), vt.size() * sizeof(float));
+        std::memcpy(v.data() + static_cast<std::size_t>(D::kTxtLen) * D::kDim, vi.data(), vi.size() * sizeof(float));
+        rope_apply(q.data(), D::kSeqLen, cos_t.data(), sin_t.data());
+        rope_apply(k.data(), D::kSeqLen, cos_t.data(), sin_t.data());
+        // attention + split outputs
+        std::vector<float> attn_out(D::kSeqLen * D::kDim);
+        joint_attention(attn_out.data(), q.data(), k.data(), v.data(), D::kSeqLen);
+        std::vector<float> o_txt, o_img;
+        linear_f(o_txt, D::kTxtLen, D::kDim, D::kDim, attn_out.data(), W(w, p + "attn.to_add_out.weight"));
+        linear_f(o_img, D::kImgLen, D::kDim, D::kDim,
+                 attn_out.data() + static_cast<std::size_t>(D::kTxtLen) * D::kDim, W(w, p + "attn.to_out.0.weight"));
+        // gated residuals
+        add_gated(img.data(), D::kImgLen, D::kDim, mi + 2 * D::kDim, o_img.data());  // gate_msa
+        add_gated(txt.data(), D::kTxtLen, D::kDim, mt + 2 * D::kDim, o_txt.data());  // c_gate_msa
+        // FF img
+        c = img; layer_norm_rows(c.data(), D::kImgLen, D::kDim, D::kEps);
+        modulate(c.data(), D::kImgLen, D::kDim, mi + 4 * D::kDim, mi + 3 * D::kDim);  // scale_mlp, shift_mlp
+        linear_f(d, D::kImgLen, 2 * D::kMlpInner, D::kDim, c.data(), W(w, p + "ff.linear_in.weight"));
+        swiglu(d.data(), D::kImgLen, D::kMlpInner, e);
+        linear_f(f, D::kImgLen, D::kDim, D::kMlpInner, e.data(), W(w, p + "ff.linear_out.weight"));
+        add_gated(img.data(), D::kImgLen, D::kDim, mi + 5 * D::kDim, f.data());       // gate_mlp
+        // FF txt
+        c = txt; layer_norm_rows(c.data(), D::kTxtLen, D::kDim, D::kEps);
+        modulate(c.data(), D::kTxtLen, D::kDim, mt + 4 * D::kDim, mt + 3 * D::kDim);
+        linear_f(d, D::kTxtLen, 2 * D::kMlpInner, D::kDim, c.data(), W(w, p + "ff_context.linear_in.weight"));
+        swiglu(d.data(), D::kTxtLen, D::kMlpInner, e);
+        linear_f(f, D::kTxtLen, D::kDim, D::kMlpInner, e.data(), W(w, p + "ff_context.linear_out.weight"));
+        add_gated(txt.data(), D::kTxtLen, D::kDim, mt + 5 * D::kDim, f.data());       // c_gate_mlp
+        if (blk == 0) { dump_dbg(debug_dir, "05_img_b0", img); dump_dbg(debug_dir, "05_txt_b0", txt); }
+    }
+
+    // ---- 6. single-stream blocks over [txt | img]
+    std::vector<float> x(D::kSeqLen * D::kDim);
+    std::memcpy(x.data(), txt.data(), txt.size() * sizeof(float));
+    std::memcpy(x.data() + static_cast<std::size_t>(D::kTxtLen) * D::kDim, img.data(), img.size() * sizeof(float));
+    for (int blk = 0; blk < D::kSingleBlocks; ++blk) {
+        const std::string p = "single_transformer_blocks." + std::to_string(blk) + ".";
+        const float* ms = mod_single.data();  // (shift, scale, gate)
+        a = x; layer_norm_rows(a.data(), D::kSeqLen, D::kDim, D::kEps);
+        modulate(a.data(), D::kSeqLen, D::kDim, ms + D::kDim, ms);
+        linear_f(b, D::kSeqLen, 3 * D::kDim + 2 * D::kMlpInner, D::kDim, a.data(),
+                 W(w, p + "attn.to_qkv_mlp_proj.weight"));
+        // split qkv | mlp
+        std::vector<float> q(D::kSeqLen * D::kDim), k(D::kSeqLen * D::kDim), v(D::kSeqLen * D::kDim);
+        for (int s = 0; s < D::kSeqLen; ++s) {
+            const float* row = b.data() + static_cast<std::size_t>(s) * (3 * D::kDim + 2 * D::kMlpInner);
+            std::memcpy(q.data() + static_cast<std::size_t>(s) * D::kDim, row, D::kDim * sizeof(float));
+            std::memcpy(k.data() + static_cast<std::size_t>(s) * D::kDim, row + D::kDim, D::kDim * sizeof(float));
+            std::memcpy(v.data() + static_cast<std::size_t>(s) * D::kDim, row + 2 * D::kDim, D::kDim * sizeof(float));
+        }
+        rmsnorm_heads(q.data(), D::kSeqLen * D::kHeads, W(w, p + "attn.norm_q.weight"), D::kEps);
+        rmsnorm_heads(k.data(), D::kSeqLen * D::kHeads, W(w, p + "attn.norm_k.weight"), D::kEps);
+        rope_apply(q.data(), D::kSeqLen, cos_t.data(), sin_t.data());
+        rope_apply(k.data(), D::kSeqLen, cos_t.data(), sin_t.data());
+        std::vector<float> attn_out(D::kSeqLen * D::kDim);
+        joint_attention(attn_out.data(), q.data(), k.data(), v.data(), D::kSeqLen);
+        // mlp half: [1536, 18432] -> SwiGLU -> [1536, 9216]
+        std::vector<float> mlp_in(static_cast<std::size_t>(D::kSeqLen) * 2 * D::kMlpInner);
+        for (int s = 0; s < D::kSeqLen; ++s) {
+            const float* row = b.data() + static_cast<std::size_t>(s) * (3 * D::kDim + 2 * D::kMlpInner) + 3 * D::kDim;
+            std::memcpy(mlp_in.data() + static_cast<std::size_t>(s) * 2 * D::kMlpInner, row,
+                        2 * D::kMlpInner * sizeof(float));
+        }
+        swiglu(mlp_in.data(), D::kSeqLen, D::kMlpInner, c);
+        // cat [attn_out, swiglu] -> to_out
+        std::vector<float> cat(static_cast<std::size_t>(D::kSeqLen) * (D::kDim + D::kMlpInner));
+        for (int s = 0; s < D::kSeqLen; ++s) {
+            float* dst = cat.data() + static_cast<std::size_t>(s) * (D::kDim + D::kMlpInner);
+            std::memcpy(dst, attn_out.data() + static_cast<std::size_t>(s) * D::kDim, D::kDim * sizeof(float));
+            std::memcpy(dst + D::kDim, c.data() + static_cast<std::size_t>(s) * D::kMlpInner,
+                        D::kMlpInner * sizeof(float));
+        }
+        linear_f(d, D::kSeqLen, D::kDim, D::kDim + D::kMlpInner, cat.data(), W(w, p + "attn.to_out.weight"));
+        add_gated(x.data(), D::kSeqLen, D::kDim, ms + 2 * D::kDim, d.data());  // gate
+        if (blk == 0) dump_dbg(debug_dir, "06_x_s0", x);
+    }
+
+    // ---- 7. drop txt tokens, norm_out (AdaLayerNormContinuous), proj_out
+    std::vector<float> img_out(x.begin() + static_cast<std::size_t>(D::kTxtLen) * D::kDim, x.end());
+    std::vector<float> out_mod;
+    linear_f(out_mod, 1, 2 * D::kDim, D::kDim, silu_temb.data(), W(w, "norm_out.linear.weight"));
+    layer_norm_rows(img_out.data(), D::kImgLen, D::kDim, D::kEps);
+    modulate(img_out.data(), D::kImgLen, D::kDim, out_mod.data(), out_mod.data() + D::kDim);  // scale, shift
+    dump_dbg(debug_dir, "07_img_norm_out", img_out);
+    linear_f(g, D::kImgLen, D::kInCh, D::kDim, img_out.data(), W(w, "proj_out.weight"));
+
+    out.resize(g.size());
+    f32_to_bf16(g.data(), out.data(), g.size());
+}
+
+void euler_flowmatch_step(const std::uint16_t* latents, const std::uint16_t* v,
+                          float sigma, float sigma_next, int n,
+                          std::vector<std::uint16_t>& next) {
+    next.resize(n);
+    const float ds = sigma_next - sigma;
+    for (int i = 0; i < n; ++i) {
+        const float x = bf16_bits_to_f32(latents[i]);
+        const float vv = bf16_bits_to_f32(v[i]);
+        const float delta = rbf(ds * vv);  // bf16 tensor * f32 scalar -> bf16
+        const float r = rbf(x + delta);
+        next[i] = static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(r) >> 16);
+    }
+}
+
+}  // namespace flm::flux2
