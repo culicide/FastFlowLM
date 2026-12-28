@@ -149,6 +149,11 @@ lent ~30–60 s/image mais correct) + lodepng. Critère : `curl /v1/images/gener
 renvoie un PNG identique (± tolérance bf16) au PNG de référence Phase 1.
 
 **Phase 3 — DiT sur NPU (1–2 sem, le gros morceau)** — plan détaillé exécutable : [`docs/flux2-klein-phase3-npu.md`](flux2-klein-phase3-npu.md)
+> **Statut : WP3.4 clos.** Config par défaut = GEMM bf16 sur NPU + FlashAttention
+> AVX-512 fp32 sur CPU (auto-détection `accel0`) : 6,7–7,0 s/pas, run HTTP complet
+> **48,4 s**, PSNR 37,5 dB, PNG max 72/255 — critères révisés PSNR ≥ 37 dB,
+> max ≤ 85/255 (**ALL PASS**). L'attention kernel .xclbin reste opt-in
+> (`FLM_FLUX2_NPU_ATTNKERNEL=1`, scores bf16 → 27 dB, voir §8/§9).
 Conversion q4nx des 5+20 blocs ; `npu_sequence` par bloc (GEMM Q4 via
 `dequant_mm_Q4_1_*`, attention via `VisionAttention`/`mha` d128 non-causal,
 SiLU/softmax via `Non_linear` ou CPU si trop petits) ; AdaLN + RoPE sur CPU

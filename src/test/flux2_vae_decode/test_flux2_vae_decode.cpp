@@ -42,11 +42,15 @@ std::vector<float> load_f32(const std::string& path, size_t n) {
 
 int main(int argc, char** argv) {
     std::string weights_dir, golden_dir, latents_path;
+    double min_psnr = 50.0;  // standalone VAE criterion; pass --min-psnr 37 for DiT-chained runs
+    int max_png_diff_allowed = 80;  // WP3.4 chained criterion: 85
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--weights" && i + 1 < argc) weights_dir = argv[++i];
         else if (a == "--golden" && i + 1 < argc) golden_dir = argv[++i];
         else if (a == "--latents" && i + 1 < argc) latents_path = argv[++i];  // decode custom latents (WP3.4 chaining)
+        else if (a == "--min-psnr" && i + 1 < argc) min_psnr = std::atof(argv[++i]);
+        else if (a == "--max-png-diff" && i + 1 < argc) max_png_diff_allowed = std::atoi(argv[++i]);
     }
     if (weights_dir.empty() || golden_dir.empty()) {
         std::printf("usage: %s --weights <flux2_vae_f32 dir> --golden <flux2_golden dir>\n", argv[0]);
@@ -111,7 +115,8 @@ int main(int argc, char** argv) {
     std::printf("  vs image_pt.bin : max|d|=%.5f mean|d|=%.6f PSNR=%.1f dB\n", max_abs, sum_abs / ref.size(), psnr);
     std::printf("  vs ref_512.png  : max|d8b|=%d/255 pixels-differing=%d/%d\n",
                 png_max_diff, png_diff_px, H * W);
-    const bool ok = psnr >= 50.0 && max_abs <= 0.02;
+    const bool ok = psnr >= min_psnr && (latents_path.empty() ? max_abs <= 0.02 : true) &&
+                    png_max_diff <= max_png_diff_allowed;
     std::printf("[flux2_vae_decode] %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

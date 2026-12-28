@@ -340,3 +340,61 @@ vs simulation CPU 8 bits — plancher matériel du GEMM.
 - Impact mesuré : pack_x n'était que ~20 ms/pas (0,1 %) ; gain total modeste
   (8,5–9,3 → 8,3–8,7 s/pas). Le vrai coût restant : attention CPU (~10 s/pas
   en NOATTN) et overhead par appel GEMM (BO+sync+unpack ~5 s/pas).
+
+## 9. Config par défaut : GEMM NPU + FlashAttention AVX-512 (WP3.4 ter)
+
+Décision : le backend hybride devient le **défaut** du moteur NPU. Le kernel
+attention .xclbin (scores bf16, §8.2) passe en opt-in
+`FLM_FLUX2_NPU_ATTNKERNEL=1` ; les flags `NOATTN`/`HYBRID` sont supprimés.
+`FLM_FLUX2_NPU=1` est **auto-détecté** quand `/dev/accel/accel0` existe et que
+`FLM_FLUX2_NPU_GEMM_XCLBIN` est posé (`FLM_FLUX2_NPU=0` force le CPU).
+
+Critères WP3.4 révisés (validés avec l'utilisateur) : **PSNR ≥ 37 dB,
+max|d| ≤ 85/255, mean ≤ 3/255** — à 37 dB l'image est visuellement
+indiscernable du golden.
+
+### 9.1 Attention CPU FlashAttention AVX-512 (`flux2_attn_fast.hpp`)
+
+Online softmax (m/l/O avec rescaling) par (tête, bloc-q 64), KV tuilé 64,
+accumulation fp32 partout (sémantique torch : entrées bf16-grid, scores fp32 —
+plus fidèle que l'ancien chemin CPU qui quantifiait scores/vt en bfp16).
+K transposé par tête `[dh][S]` pour vectoriser les scores le long de j ;
+exp via poly exp2 minimax (`roundscale` + échelle d'exposant bitée).
+Sorties arrondies bf16 (rbf) comme le reste du DiT.
+
+Perfs (S=1536, 24 têtes, 32 threads) : **37 ms/attention** (cold 127 → warm
+37) soit ~0,93 s/pas contre ~10 s/pas avant. Deux découvertes clés :
+- **conflits de sets L1** : stride KT = 1536 floats = exactement 96 lignes
+  cache → toutes les lignes d'une tuile dans le même set L1 (8 voies) ;
+  padding +64 floats : 92 → 36 ms (2,5×).
+- réutilisation des loads : scores en i-majeur avec 4 strips j (1 broadcast
+  pour 4 FMA), PV en bloc de 2 lignes i (1 load V pour 2 FMA) : 36 → 23 ms.
+- justesse : cos = 0,99999862 vs oracle numpy fp32 (max|d| 9,7e-4 = arrondi
+  bf16 de sortie).
+
+### 9.2 Moins d'appels XRT et BO persistants
+
+- **qkv fusionné** : `flux2_npu_gemm_fused3` concatène les poids packés de
+  to_q/to_k/to_v (layout nb-contigu → simple concat, jamais re-packé) et
+  fait 1 GEMM N=9216 (2 appels kernel 8192+1024) au lieu de 3 ; cache par
+  triple de pointeurs. Gate/up : déjà un seul tenseur `linear_in` N=18432
+  (3 appels kernel, plafond N≤8192/y-stride).
+- **BO persistants par app** : les tailles bx/bw/by sont déterminées par la
+  clé (R,K,N) → créés une fois à la construction de `GemmApp`, plus de
+  create/destroy XRT par appel.
+- GEMM path : ~7,6 → ~6,0 s/pas.
+
+### 9.3 Chronos finaux (seed 42, 4 pas, Zen 5 + NPU)
+
+| Étape | Temps |
+|---|---|
+| chargement poids | 12,9 s |
+| pas DiT 1–4 | **6,7–7,0 s** chacun |
+| VAE decode 512² | 6,3 s |
+| **run HTTP complet `run_test.sh`** | **48,4 s** |
+
+Validation HTTP : 7/7 cas de validation PASS, PNG max **72/255** (≤85),
+mean **1,69/255** (≤3), PSNR **37,5 dB** (≥37) — **ALL PASS**.
+cos step4 = 0,99704, post_bn = 0,99728.
+
+Le CPU pur (sans NPU) bénéficie aussi de l'attention rapide : 142 → 136 s/pas.
