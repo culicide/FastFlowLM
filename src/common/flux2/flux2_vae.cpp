@@ -6,6 +6,8 @@
 #include "flux2_vae.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <functional>
@@ -122,7 +124,7 @@ void upsample_nearest_2x(const float* x, float* y, int C, int H, int W) {
 
 /// Conv2d stride 1 pad `pad`, kernel k x k, via im2col + gemm_at with M blocking.
 /// x: [Ci,H,W], w: [Co,Ci,k,k] (row-major = B[Co][Ci*k*k]), b: [Co], y: [Co,H,W].
-void conv2d(float* y, const float* x, const float* w, const float* bias,
+void conv2d_generic(float* y, const float* x, const float* w, const float* bias,
             int Ci, int Co, int H, int W, int k, int pad) {
     const int K = Ci * k * k;
     const int M = H * W;
@@ -154,6 +156,137 @@ void conv2d(float* y, const float* x, const float* w, const float* bias,
                 y[static_cast<int64_t>(co) * H * W + m0 + m] = Cblk[static_cast<size_t>(m) * Co + co];
     });
 }
+
+#if defined(__AVX512F__)
+static const bool g_conv_selfcheck = getenv("FLM_CONV_SELFCHECK") != nullptr;
+static const bool g_conv_timing = getenv("FLM_CONV_TIMING") != nullptr;
+static std::atomic<double> g_conv_seconds{0.0};
+/// Pack W [N,K] row-major into Bp[k][nb][16] = W[nb*16+j][k], zero-padded in N.
+/// Enables the implicit-GEMM conv: one zmm load of Bp feeds 16 FMAs.
+void pack_wt(const float* W, int N, int K, std::vector<float>& Bp, int& NB) {
+    NB = (N + 15) / 16;
+    Bp.assign(static_cast<size_t>(K) * NB * 16, 0.f);
+    for (int n = 0; n < N; ++n) {
+        const int nb = n / 16, j = n % 16;
+        const float* src = W + static_cast<size_t>(n) * K;
+        for (int kk = 0; kk < K; ++kk)
+            Bp[(static_cast<size_t>(kk) * NB + nb) * 16 + j] = src[kk];
+    }
+}
+
+/// Conv2d stride 1 — implicit GEMM, no im2col (WP5.1). Micro-kernel: 16 output
+/// pixels (contiguous w) x 16 channels, 16 zmm accumulators, explicit
+/// _mm512_fmadd_ps (immune to -ffp-contract). Input is zero-padded once per
+/// conv; the k-loop reads shifted padded rows directly (L1-resident tile).
+void conv2d(float* y, const float* x, const float* w, const float* bias,
+            int Ci, int Co, int H, int W, int k, int pad) {
+    const auto tc0 = std::chrono::steady_clock::now();
+    const int K = Ci * k * k;
+    std::vector<float> Bp;
+    int NB = 0;
+    pack_wt(w, Co, K, Bp, NB);
+    std::vector<float> bpad(static_cast<size_t>(NB) * 16, 0.f);
+    if (bias) std::memcpy(bpad.data(), bias, Co * sizeof(float));
+
+    const int Hp = H + 2 * pad, Wp = W + 2 * pad + 16;  // +16: read slack for the 16-wide tile
+    // Shared scratch: conv2d is called serially (generation is serialized by
+    // the engine mutex); workers only READ xp after the caller fills it.
+    static std::vector<float> xp;
+    xp.resize(static_cast<size_t>(Ci) * Hp * Wp);  // zeroed on first growth
+    for (int ci = 0; ci < Ci; ++ci) {
+        float* plane = xp.data() + static_cast<size_t>(ci) * Hp * Wp;
+        const float* src = x + static_cast<size_t>(ci) * H * W;
+        if (pad > 0) {
+            std::memset(plane, 0, static_cast<size_t>(pad) * Wp * sizeof(float));
+            std::memset(plane + static_cast<size_t>(H + pad) * Wp, 0,
+                        static_cast<size_t>(pad) * Wp * sizeof(float));
+        }
+        for (int h = 0; h < H; ++h) {
+            float* d = plane + static_cast<size_t>(h + pad) * Wp;
+            std::memcpy(d + pad, src + static_cast<size_t>(h) * W, W * sizeof(float));
+            std::memset(d, 0, pad * sizeof(float));
+            std::memset(d + pad + W, 0, (pad + 16) * sizeof(float));  // right pad + slack
+        }
+    }
+
+    parallel_for(H, [&](int h) {
+        for (int w0 = 0; w0 < W; w0 += 16) {
+            const int mw = std::min(16, W - w0);
+            if (mw == 16) {
+            for (int nb = 0; nb < NB; ++nb) {
+                __m512 acc[16];
+                const __m512 b0 = _mm512_loadu_ps(bpad.data() + nb * 16);
+                for (int j = 0; j < 16; ++j) acc[j] = b0;
+                int kk = 0;
+                for (int ci = 0; ci < Ci; ++ci) {
+                    const float* plane = xp.data() + static_cast<size_t>(ci) * Hp * Wp;
+                    for (int kh = 0; kh < k; ++kh) {
+                        // padded col of pixel w at tap kw = w + pad + (kw - pad) = w + kw
+                        const float* row = plane + static_cast<size_t>(h + kh) * Wp + w0;
+                        for (int kw = 0; kw < k; ++kw, ++kk) {
+                            const __m512 b = _mm512_loadu_ps(Bp.data() + (static_cast<size_t>(kk) * NB + nb) * 16);
+                            const float* a = row + kw;
+                            for (int j = 0; j < 16; ++j)
+                                acc[j] = _mm512_fmadd_ps(_mm512_set1_ps(a[j]), b, acc[j]);
+                        }
+                    }
+                }
+                // acc[j][l] = channel nb*16+l of pixel w0+j -> y[n][h][w]: transpose
+                // the 16x16 block through a stack tile, then store 16-pixel rows.
+                alignas(64) float tile[16][16];
+                for (int j = 0; j < 16; ++j) _mm512_store_ps(&tile[j][0], acc[j]);
+                const int nmax = std::min(16, Co - nb * 16);
+                for (int l = 0; l < nmax; ++l) {
+                    alignas(64) float col[16];
+                    for (int j = 0; j < 16; ++j) col[j] = tile[j][l];
+                    _mm512_storeu_ps(y + static_cast<size_t>(nb * 16 + l) * H * W
+                                         + static_cast<size_t>(h) * W + w0,
+                                     _mm512_load_ps(col));
+                }
+            }
+            } else {  // trailing partial pixel tile: scalar (rare: W % 16 != 0)
+                for (int j = 0; j < mw; ++j) {
+                    const int w = w0 + j;
+                    for (int n = 0; n < Co; ++n) {
+                        const int nb = n / 16, jj = n % 16;
+                        float s = bpad[n];
+                        int kk = 0;
+                        for (int ci = 0; ci < Ci; ++ci) {
+                            const float* plane = xp.data() + static_cast<size_t>(ci) * Hp * Wp;
+                            for (int kh = 0; kh < k; ++kh)
+                                for (int kw = 0; kw < k; ++kw, ++kk)
+                                    s += plane[static_cast<size_t>(h + kh) * Wp + w + kw] * Bp[(static_cast<size_t>(kk) * NB + nb) * 16 + jj];
+                        }
+                        y[static_cast<size_t>(n) * H * W + static_cast<size_t>(h) * W + w] = s;
+                    }
+                }
+            }
+        }
+    });
+    if (g_conv_selfcheck) {
+        std::vector<float> ref(static_cast<size_t>(Co) * H * W);
+        conv2d_generic(ref.data(), x, w, bias, Ci, Co, H, W, k, pad);
+        double mx = 0; std::size_t at = 0;
+        for (std::size_t i = 0; i < ref.size(); ++i) {
+            const double d = std::abs(y[i] - ref[i]);
+            if (d > mx) { mx = d; at = i; }
+        }
+        std::printf("[convchk] Ci=%d Co=%d %dx%d k=%d p=%d maxdiff=%.3e at %zu (n=%zu h=%zu w=%zu) got=%.6f ref=%.6f\n",
+                    Ci, Co, H, W, k, pad, mx, at, at / (H * W), (at / W) % H, at % W,
+                    y[at], ref[at]);
+    }
+    if (g_conv_timing) {
+        g_conv_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - tc0).count();
+        std::printf("[convtime] Ci=%d Co=%d %dx%d k=%d p=%d cum=%.3fs\n", Ci, Co, H, W, k, pad,
+                    g_conv_seconds.load());
+    }
+}
+#else
+void conv2d(float* y, const float* x, const float* w, const float* bias,
+            int Ci, int Co, int H, int W, int k, int pad) {
+    conv2d_generic(y, x, w, bias, Ci, Co, H, W, k, pad);
+}
+#endif
 
 /// ResnetBlock2D: y = (shortcut(x) or x) + conv2(SiLU(GN2(conv1(SiLU(GN1(x)))))).
 /// x has Ci channels, y has Co channels (separate buffers; Ci==Co iff no shortcut).
