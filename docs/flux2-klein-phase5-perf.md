@@ -84,3 +84,38 @@ benchmark vs diffusers ; docs utilisateur.
 2. WP5.2 (1) cache disque packé, (2) mmap DiT.
 3. WP5.3.
 4. WP5.4/WP5.5 selon temps restant.
+
+## Résultats mesurés (ai-serv-003, 2025-12-28)
+
+### WP5.1 — VAE : 6,3 s → **1,97 s** (CLOSES, < 1 s non atteignable)
+
+- **WP5.1a fp32** (`174d6aa`, `6e6ab71`) : conv implicit-GEMM AVX-512
+  (tuile 16 px × 16 canaux, `_mm512_fmadd_ps`, pas d'im2col, scratch pools) :
+  6,3 → 2,26 s. Plafond mesuré : ~1,4 TFLOPS fp32 tous cœurs (le noyau est à
+  ~32 % du pic FMA pur, 651 GFLOPS/cœur — goulôt broadcasts/ports mémoire ;
+  MB=24 et nb-outer testés : pires ; MB8×NB32 : +7 % sur 512ch, −32 % sur 128ch).
+- **WP5.1b dpbf16** (`c391e66`) : VDPBF16PS, taps k=3 appariés
+  (kw0,kw1)+(kw2, dummy×0) → 1 broadcast 32 bits par paire ; accumulateurs et
+  biais fp32. Défaut activée sur AVX512BF16, `FLM_VAE_FP32=1` pour l'fp32.
+  conv 1,64 → 1,33 s ; decode **1,97 s**. Gate standalone : **PSNR 73,1 dB**
+  (≥ 50 exigé) ; chaîné HTTP : ALL PASS (mean 5,35/255, PSNR 27,09 ≥ 27).
+- Plancher honnête : le décodeur VAE fait 2,4 TFLOP ; en dpbf16 (2× le fp32,
+  mesure micro-bench 242/130) le plancher pratique est ~1,5-1,9 s. **< 1 s
+  exigerait int8/fp16-tensor, hors gate qualité.**
+
+### WP5.2 — Chargement à froid : 19,3 s → **~1 s** (CLOSES)
+
+- Cache disque packé `<dir>/packv1.bin` (clé = mtime+taille de weights.bin,
+  version = magic FLP1) : hit = mmap zéro-copie, sans conversion ni packing.
+  DiT warm **0,3 s** (was 12,9), texte warm **0,2 s** (was 6,4).
+- Poids 2-D packés : copie fp32 libérée après packing (clés par sentinelles) :
+  RSS serveur **24 GB → 10,6 GB**. Poids M<256 (timestep_embedder,
+  modulation, norm_out.linear) gardés fp32 (rejet noyau NPU M≥256).
+- Cold miss (premier run) : DiT 8,1 s (io 1,4 + conv 2,8 + pack 2,9) puis écrit
+  le cache ; octets packés régénérés **identiques** (sha256 vérifié).
+- Gates : dit_out cos 0,99976 ; prompt_embeds cos 0,99950 ; run_test.sh ALL PASS.
+
+### Chronos courante (chaud)
+
+texte 2,8 s + DiT 4×6,8 s + VAE 2,0 s ≈ **32 s** ; premier run après boot ≈ 33 s
+(chargement ~1 s via cache).
