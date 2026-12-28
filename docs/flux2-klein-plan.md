@@ -148,7 +148,7 @@ bit-exact (`src/test/flux2_png_roundtrip/`, PASS).
 lent ~30–60 s/image mais correct) + lodepng. Critère : `curl /v1/images/generations`
 renvoie un PNG identique (± tolérance bf16) au PNG de référence Phase 1.
 
-**Phase 3 — DiT sur NPU (1–2 sem, le gros morceau)**
+**Phase 3 — DiT sur NPU (1–2 sem, le gros morceau)** — plan détaillé exécutable : [`docs/flux2-klein-phase3-npu.md`](flux2-klein-phase3-npu.md)
 Conversion q4nx des 5+20 blocs ; `npu_sequence` par bloc (GEMM Q4 via
 `dequant_mm_Q4_1_*`, attention via `VisionAttention`/`mha` d128 non-causal,
 SiLU/softmax via `Non_linear` ou CPU si trop petits) ; AdaLN + RoPE sur CPU

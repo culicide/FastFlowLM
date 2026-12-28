@@ -1,0 +1,153 @@
+# Phase 3 — DiT flux2-klein sur NPU XDNA 2 (plan détaillé)
+
+Objectif : exécuter les 4 pas Euler du DiT (5 double + 20 single blocs) sur le
+NPU XDNA 2 de la cible (Ryzen AI MAX+ 395), en gardant la parité bf16 avec le
+golden (cos ≥ 0,998/pas, PNG final ≤ 80/255 max). Cible de performance :
+≤ 5 s/pas (vs 142 s CPU fp32), image complète < 1 min.
+
+Ancrage : audit « Brique 2 bis » de `docs/flux2-klein-plan.md` (seq 1536
+native, shim 4096, chunking Q/KV, V padding nul) — ce document le rend
+exécutable.
+
+## 0. Prérequis bloquants (avant toute écriture de kernel)
+
+| # | Prérequis | État | Action |
+|---|---|---|---|
+| P0 | Accès `/dev/accel/accel0` pour `demo` | **refusé** (`crw-rw---- root:render`) | Demander à l'admin : `usermod -aG render demo` (ou ACL `setfacl -m u:demo:rw /dev/accel/accel0`). Sans cela, rien d'NPU n'est testable sur la cible. |
+| P1 | RyzenAI SDK (runtime XRT userspace + `aiecc.py` + compiler AIE) dans le conteneur de build | absent (`/opt/xilinx` vide) | Installer le SDK AMD (installeur `.run` en espace utilisateur, ou conteneur `ghcr.io/amd/ryzenai-ai-stack`) ; vérifier `aiecc.py --version` et `xrt-smi examine`. |
+| P2 | Conteneur docker avec `--device /dev/accel` | image `flux2-build` sans device | Lancer les tests NPU avec `docker run --device /dev/accel/accel0 -v /dev:/dev` (groupe docker déjà acquis). |
+| P3 | Poids DiT convertis | ✅ `flux2_dit_bf16` (cible) | réutiliser `tools/flux2_weights/convert_weights.py`. |
+
+## 1. WP3.1 — Instanciation `attention_*_DH_128.cc` (kernel VisionAttention)
+
+**Contexte vérifié** (`flm-dev-kit/FLM_Xclbin/VisionAttention/`) :
+- Les kernels sont des fichiers `.cc` auto-contenus dans
+  `kernel/attention/attention_8_8_8/`, nommés
+  `attention_{LQ_PER_CT}_{LK_PER_CT}_{LQ_internal}_{LK_V_internal}_mm_8_8_8_DH_{DH}[_LOW_PRECISION].cc`,
+  chacun définissant `extern "C" attention_bf16(q, kv_ping, kv_pong, S, O, rtp, ping_pong)`
+  avec `constexpr int DH` codé en dur ; le cœur paramétrique est
+  `kernel/attention/attention_core.h` (`static_assert(DH % s == 0)` → 128 % 8 = 0 ✓).
+- Le build xclbin est piloté par `hostAttention_whoel_array/Makefile`
+  (variables `DH`, `LQ_PER_CT`, `LK_PER_CT`, `LQ_internal`, `lk_lv_internal`,
+  `NUM_HEAD`, `SHIM_L_SEQ`, `SHIM_S_SEQ`, `NUM_OF_COLUMNS`, `LOW_PRECISION`,
+  table `MODEL_TYPE`).
+
+**Étapes** :
+1. Créer les deux variantes par copie de `attention_64_512_32_16_mm_8_8_8_DH_64.cc`
+   (+ `_LOW_PRECISION`) → `attention_64_512_32_16_mm_8_8_8_DH_128.cc` :
+   `constexpr int DH = 128;` — tout le reste identique (LQ_internal=32,
+   LK_V_internal=16, r=s=t=8). Vérifier au passage les buffers SRAM déclarés
+   dans le `.cc` (S_buffer, ping/pong KV) passent l'étape de compilation
+   (budget 512 Ko/tile largement dimensionné d'après l'audit : KV 2·32·128·2 B
+   = 16 Ko, Q 8 Ko, S 32·512 bf16 = 32 Ko).
+2. Ajouter l'entrée `FLUX2_KLEIN-VISION-ATTENTION` à la table `MODEL_TYPE` du
+   Makefile : `r=s=t=8, DH=128, LQ_PER_CT=32, LK_PER_CT=512, LQ_internal=32,
+   lk_lv_internal=16, NUM_HEAD=24, SHIM_L_SEQ=4096, SHIM_S_SEQ=4096,
+   NUM_OF_COLUMNS=8, NUM_OF_CT_PER_COLUMN=4, CU_MODE=2, LOW_PRECISION=1`.
+   Mapping seq 1536 : 1536/32 = 48 tuiles Q sur 32 CT → 2 passes (16 CT en
+   pointe) ; KV 1536/512 = 3 passes — pas de reste, pas de shim spécial.
+3. `make bitstream MODEL_TYPE=FLUX2_KLEIN-VISION-ATTENTION` (conteneur P1/P2) ;
+   l'artefact xclbin est déposé dans le dépôt (hors Git, checksum dans le plan).
+4. **Validation fp64** (protocole calqué sur `Qwen3_5/bidirectional_attention_prefill`) :
+   driver python (pattern `hostAttention_whoel_array/iron/attention_bf16_aie.py`)
+   avec Q/K/V bf16 [1536, 24, 128] générés depuis le golden réel (Q/K/V du bloc
+   double 0 dumpés par `flux2_dit --debug-dir`), attention **non causale**,
+   comparaison fp64 torch : critère cos ≥ 0,9999 par tête, max|d| au niveau
+   bfp16. Cas padding : séquence paddée → V=0 strict, scores masqués via `-inf`
+   avant softmax (déjà la sémantique du CPU).
+5. Mesurer le temps kernel pour (24 têtes, 1536², DH 128) → alimenter le budget
+   performance (attention ≈ 0,7 TFLOP/pas).
+
+**Livrables** : 2 `.cc`, entrée Makefile, driver `tools/flux2_npu/attn128_check.py`,
+xclbin validé, métriques dans ce document.
+
+## 2. WP3.2 — Repacking bfp16 des poids (et activations)
+
+**Contexte** : l'MMUL AIE2 n'a pas de chemin bf16 natif ; il évalue le bf16 en
+**bfp16** (bloc de 8 : mantisse 8 bits + exposant partagé). Un poids bf16
+chargé brut dans un MMUL sans repacking blocké = erreur de layout (et perte de
+précision si l'exposant partagé est mal choisi).
+
+**Étapes** :
+1. Étendre `tools/flux2_weights/convert_weights.py` avec `--dtype bfp16` :
+   pour chaque Linear `[out, in]` : découpage en blocs de 8 le long de K,
+   exposant partagé = max(exposants du bloc) (RNE), mantisses 8 bits ; layout
+   entrelacé exigé par `attention_core.h`/les kernels GEMM AIE (K-majeur,
+   blocs 8 alignés sur r/s/t). Émettre `manifest.json` avec `dtype: bfp16`.
+2. **Étude d'impact précision hors-ligne** (Mac, numpy) : GEMM simulé
+   bfp16(bloc 8) vs bf16 torch sur les 122 GEMM du DiT : exiger
+   cos ≥ 0,9999/pas en réinjectant dans le pipeline CPU (le dump `--debug-dir`
+   sert d'oracle). Si dérive > tolérance : envisager le blocage par 4 ou le
+   scaling par ligne (QAT-lite) — décision documentée ici.
+3. Port C++ du repacker dans `tools/flux2_weights/repack_bfp16.cpp` (ou python,
+   si le temps de conversion reste < 5 min) + test unitaire contre la référence
+   numpy.
+4. Les activations (sorties de GEMM → entrées du suivant) restent bf16-grid
+   côté CPU ; la frontière CPU↔NPU convertit en bfp16 à l'écriture des buffers
+   shim (coût négligeable, vectorisable AVX-512).
+
+**Livrables** : convertisseur étendu, étude précision chiffrée, test unitaire.
+
+## 3. WP3.3 — Moteur DiT sur NPU (graphe par bloc, exécution 4×)
+
+**Découpage op par op** (FLOPs ≈ 100 % GEMM+attention sur NPU ; le reste CPU) :
+
+| Op | Lieu | Justification |
+|---|---|---|
+| QKV/out projections, FFN SwiGLU (GEMM) | NPU (MMUL bfp16) | 95 % des FLOPs |
+| Attention conjointe [txt 512 \| img 1024] | NPU (kernel WP3.1) | 0,7 TFLOP/pas |
+| QK-RMSNorm + RoPE 4 axes | CPU (déjà écrit, `flux2_dit.cpp`) | 1536×3072 élémentaire, minuscule |
+| Modulations AdaLN (chunk 6/3), SwiGLU élémentaire, additions résiduelles | CPU | bf16-grid déjà validé |
+| Philox/MT19937, Euler, BN denorm, unpatchify | CPU (déjà écrit) | bit-exact golden |
+| VAE | CPU (7,7 s, Phase 5 pour dpbf16) | hors périmètre Phase 3 |
+
+**Étapes** :
+1. Abstraction backend : extraire l'interface `DitBackend` (CPU existant, NPU à
+   venir) dans `flux2_dit.hpp` ; `Flux2Engine` choisit via `FLM_FLUX2_BACKEND=cpu|npu`.
+2. Graphes RyzenAI MLIR par type de bloc (double ×1 représentatif, single ×1),
+   pattern des engines `FLM_DLL` (`qwen3_rerank_npu`) : poids bfp16 inline,
+   entrées activations bf16 via shim, sortie bf16. Compilation offline
+   (`build_flux2_klein.sh`), artefacts versionnés hors Git.
+3. Orchestration : `flux2_engine.cpp` appelle le backend NPU pour GEMM+attention
+   de chaque bloc ; **la mutex du singleton (jalon 3) est la file d'attente NPU**.
+   Peser le coût shim↔RAM par bloc (≈ 1536·3072·2 B × 3 entrées/sorties) ; si
+   dominant, fusionner les petits ops dans le graphe (MLIR elementwise).
+4. Streaming poids : 6,5 Go bf16 → bfp16 ≈ 6,5 Go ; vérifier le débit shim
+   (objectif : chargement séquentiel par bloc < 100 ms/bloc, sinon précharger
+   les poids des 25 blocs en RAM et recharger le graphe par type seulement).
+5. Jalon intermédiaire : **un bloc single complet NPU** (QKV → attn → out →
+   résidus + FFN) vs CPU, cos ≥ 0,9999 sur les dumps du golden.
+
+**Livrables** : backend NPU branché, 2 graphes compilés, jalon 1-bloc vert.
+
+## 4. WP3.4 — Intégration et validation bout-en-bout
+
+1. `test_flux2_dit_step --backend npu` : 4 pas vs golden, critères identiques
+   au CPU (cos/pas ≥ 0,998, cos post_bn ≥ 0,998).
+2. `run_test.sh` (harness HTTP du jalon 3) avec `FLM_FLUX2_BACKEND=npu` :
+   PNG vs `ref_512.png` max ≤ 80/255, mean ≤ 3/255.
+3. Budget perf : temps/pas mesuré (attention kernel + GEMM + overhead shim),
+   tableau dans ce document ; comparer à l'objectif ≤ 5 s/pas.
+4. Bascule : le backend NPU devient la défaut si et seulement si 1–3 sont verts
+   deux runs consécutifs.
+
+## 5. Risques et mitigation
+
+| Risque | Impact | Mitigation |
+|---|---|---|
+| Accès `/dev/accel` refusé à `demo` | bloquant total | P0 — demande admin (groupe `render`) |
+| SDK RyzenAI indisponible en non-root | bloquant build xclbin | conteneur officiel AMD ; sinon poste admin pour `aiecc` |
+| bfp16 trop juste vs bf16 (WP3.2) | parité perdue | étude chiffrée avant intégration ; repli bloc 4 / scaling |
+| DH=128 hors budget SRAM d'un CT | bloquant kernel | audit dit OK ; sinon LK_V_internal=8 (2× ping/pong) |
+| Overhead shim par bloc > calcul | perf ratée | fusion MLIR des petits ops, batch par bloc, DMA double-buffer |
+| 6,5 Go poids | RAM/bandwidth | streaming par bloc + préchargement sélectif |
+
+## 6. Ordre d'exécution et effort estimé
+
+1. **Semaine 1** : P0/P1 (admin + SDK) → WP3.1 (kernel DH_128 + xclbin + fp64)
+   → WP3.2 (repack + étude précision) en parallèle (ne dépend pas du NPU).
+2. **Semaine 2** : WP3.3 (1 bloc → 25 blocs) → WP3.4 (bout-en-bout + perf).
+3. Repli si P0/P1 bloque > 1 semaine : WP3.2 seul (indépendant, utile Phase 5
+   dpbf16 CPU) et WP3.1 compilable hors cible (aiecc sur poste dev Linux).
+
+Critère global Phase 3 : `curl seed=42` → PNG ≤ 80/255 max en < 60 s sur Zen 5.
