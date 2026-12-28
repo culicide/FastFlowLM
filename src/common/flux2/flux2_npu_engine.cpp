@@ -19,6 +19,9 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
+#if defined(__AVX512F__)
+#include <immintrin.h>
+#endif
 
 #include "npu_utils/npu_utils.hpp"
 #include "AttentionRumtimeSequence.hpp"
@@ -44,17 +47,39 @@ inline float bf2f(bf16 u) {
     return f;
 }
 
-void pack_x(uint8_t* dst, const bf16* x, int M, int m_pad, int K) {
+/// pack_x straight from fp32 activations (WP5.3): bf16 conversion fused into
+/// the block loop — no intermediate m_pad*K buffer (saves an alloc + two
+/// memory passes per GEMM).
+void pack_x_f32(uint8_t* dst, const float* x, int M, int m_pad, int K) {
     const int KC = K / 128;
 #pragma omp parallel for
-    for (int r = 0; r < m_pad; r++)
+    for (int r = 0; r < m_pad; r++) {
+        bf16 blk[8];
         for (int k8 = 0; k8 < K / 8; k8++) {
             const int kc = k8 / 16, kt = k8 % 16;
             uint8_t* o = dst + (((size_t)(r / 16) * KC + kc) * bfp16_gemm::X_BLOCK_WORDS * 4) +
                          kt * 144 + ((r % 16) / 8) * 72 + (r % 8) * 9;
-            if (r < M) pack_bfp16::encode_block(o, &x[(size_t)r * K + 8 * k8]);
-            else std::memset(o, 0, 9);
+            if (r < M) {
+                const float* s = x + static_cast<size_t>(r) * K + 8 * k8;
+                for (int j = 0; j < 8; ++j) blk[j] = f2bf(s[j]);
+                pack_bfp16::encode_block(o, blk);
+            } else std::memset(o, 0, 9);
         }
+    }
+}
+
+/// bf16-bits -> fp32 row (WP5.3): the shift is one vpmovzxwd+vpslld per 16.
+void bf2f_row(const bf16* src, float* dst, int n) {
+    int i = 0;
+#if defined(__AVX512F__)
+    for (; i + 16 <= n; i += 16) {
+        const __m512i v = _mm512_cvtepu16_epi32(
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i)));
+        _mm512_storeu_ps(dst + i,
+                         _mm512_castsi512_ps(_mm512_slli_epi32(v, 16)));
+    }
+#endif
+    for (; i < n; ++i) dst[i] = bf2f(src[i]);
 }
 
 void pack_w(uint8_t* dst, const bf16* w, int N, int K) {
@@ -403,6 +428,13 @@ bool flux2_npu_gemm_h(std::uint64_t handle, const float* A, int M, float* out) {
 
 bool gemm_core(const WEnt& ent, const float* A, int M, int N, int K, float* out) {
     if (M < 256) return false;  // tiny GEMMs stay on CPU
+    static const bool g_gemm_timing = std::getenv("FLM_NPU_GEMM_TIMING") != nullptr;
+    static std::atomic<double> t_packA{0}, t_copyx{0}, t_copyw{0}, t_run{0}, t_out{0};
+    static std::atomic<long> n_calls{0};
+    const auto gt0 = std::chrono::steady_clock::now();
+    const auto gms = [](std::chrono::steady_clock::time_point a) {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count();
+    };
     const int m_pad = (M + 255) / 256 * 256;
     const int kc = K / 128;
     const bool stream = kc > 24;
@@ -434,14 +466,11 @@ bool gemm_core(const WEnt& ent, const float* A, int M, int N, int K, float* out)
     };
     const uint64_t fp = fingerprint(A, (size_t)M * K);
     if (cA != A || cM != m_pad || cK != K || cfp != fp) {
-        std::vector<bf16> ab((size_t)m_pad * K);
-#pragma omp parallel for schedule(static)
-        for (size_t i = 0; i < (size_t)M * K; ++i) ab[i] = f2bf(A[i]);
-        for (int r = M; r < m_pad; ++r) std::memset(&ab[(size_t)r * K], 0, K * 2);
         cbuf.resize(bfp16_gemm::x_bytes(m_pad, K));
-        pack_x(cbuf.data(), ab.data(), M, m_pad, K);
+        pack_x_f32(cbuf.data(), A, M, m_pad, K);
         cA = A; cM = m_pad; cK = K; cfp = fp;
     }
+    const double gt_pack = g_gemm_timing ? gms(gt0) : 0.0;
 
     const size_t w_nb_bytes = static_cast<size_t>(8) * kc * 2 * (bfp16_gemm::W_HALF_WORDS * 4);
     const size_t xfull = bfp16_gemm::x_bytes(m_pad, K);
@@ -458,13 +487,16 @@ bool gemm_core(const WEnt& ent, const float* A, int M, int N, int K, float* out)
             auto* bx = &*ga->bx;
             auto* bw = &*ga->bw;
             auto* by = &*ga->by;
+            const double tx0 = g_gemm_timing ? gms(gt0) : 0.0;
             std::memcpy(bx->data(), xchunk, xbytes);
             // packed layout is contiguous per nb block: slice [n0/1024, (n0+n)/1024)
+            const double tx1 = g_gemm_timing ? gms(gt0) : 0.0;
             std::memcpy(bw->data(), ent.data() + w_nb_bytes * (n0 / 1024), bw->size());
             std::fill(by->data(), by->data() + static_cast<size_t>(rows) * n, bf16{0});
             bx->sync_to_device();
             bw->sync_to_device();
             by->sync_to_device();
+            const double tr0 = g_gemm_timing ? gms(gt0) : 0.0;
             auto run = ga->app.create_run(*by, *bx, *bw);
             run.start();
             if (run.wait(std::chrono::milliseconds(30000)) != ERT_CMD_STATE_COMPLETED) {
@@ -472,12 +504,23 @@ bool gemm_core(const WEnt& ent, const float* A, int M, int N, int K, float* out)
                 return false;
             }
             by->sync_from_device();
+            const double tr1 = g_gemm_timing ? gms(gt0) : 0.0;
             const int rreal = std::min(rows, M - r0);
 #pragma omp parallel for schedule(static)
             for (int r = 0; r < rreal; ++r)
-                for (int c = 0; c < n; ++c)
-                    out[static_cast<size_t>(r0 + r) * N + n0 + c] = bf2f(by->data()[static_cast<size_t>(r) * n + c]);
+                bf2f_row(by->data() + static_cast<size_t>(r) * n,
+                         out + static_cast<size_t>(r0 + r) * N + n0, n);
+            if (g_gemm_timing) {
+                t_copyx += tx1 - tx0; t_copyw += tr0 - tx1; t_run += tr1 - tr0;
+                t_out += gms(gt0) - tr1;
+            }
         }
+    }
+    if (g_gemm_timing) {
+        t_packA += gt_pack;
+        if (++n_calls % 64 == 0)
+            std::fprintf(stderr, "[gemmtiming] packA=%.2fs copyx=%.2fs copyw=%.2fs run=%.2fs out=%.2fs\n",
+                         t_packA.load(), t_copyx.load(), t_copyw.load(), t_run.load(), t_out.load());
     }
     return true;
 }
