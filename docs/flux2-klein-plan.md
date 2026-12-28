@@ -230,3 +230,21 @@ embedders, RoPE, blocs 0) collent au niveau bf16 (cos ≥ 0,99998).
 Le SDPA torch CPU upcast tout en fp32 : ne pas arrondir scores/probs en bf16.
 Total image complète ≈ 9,7 min en fp32 naïf ; le chemin bf16 `dpbf16` (Phase 5)
 doit diviser par ~4.
+
+### Jalon 3 — câblage HTTP (2026-12-28, Zen 5)
+
+`POST /v1/images/generations` de bout en bout, test `flux2_http_integration`
+(serveur socket brut réutilisant validation+moteur+PNG, `run_test.sh` + curl) :
+
+- **randn seed → bit-exact** : torch ≥ 2.16 CPU n'utilise plus Philox mais
+  **MT19937** (`ATen/core/MT19937RNGEngine.h`) + uniform `(w&0xFFFFFF)·2⁻²⁴` +
+  Box-Muller 16-blocs (paires (j, j+8)) + cast bf16 — porté en C++
+  (`flux2_mtrand.hpp`), 0/131072 de différence vs le golden.
+- `Flux2Engine` singleton (DiT+VAE chargés une fois, `std::mutex` dédié à la
+  génération — sérialisation mémoire, préparant la file NPU Phase 3).
+- Validation : `steps != 4` → 400, `size != 512x512` → 400, `n != 1` → 400,
+  `seed` entier ≥ 0, `response_format` b64_json ; 7 cas 400 verts.
+- Génération curl seed=42 → HTTP 200, `b64_json` décodé vs `ref_512.png` :
+  **max|d| = 65/255, mean|d| = 1,16/255** (identique au test DiT hors-ligne).
+- Bugs corrigés en route : decode VAE appelé en 32×32 au lieu de 64×64
+  (lecture hors bornes), unpack via axes img_ids [2],[3] au lieu de [1],[2].
