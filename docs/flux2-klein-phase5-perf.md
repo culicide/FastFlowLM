@@ -159,4 +159,9 @@ texte 2,8 s + DiT 4×6,8 s + VAE 2,0 s ≈ **32 s** ; premier run après boot �
   [-o out.png]`, moteur in-process via `FLM_FLUX2_ASSETS` (pattern `flm tts`).
   Corps `run_image` vérifié en `-fsyntax-only` contre les vraies en-têtes
   (le conteneur aie-build n'a pas boost/curl pour builder le binaire complet).
-- **Benchmark diffusers CPU** : voir tableau ci-dessous.
+- **Benchmark diffusers CPU** : `Flux2KleinPipeline` bf16 sur CPU **M1 Pro
+  (10 cœurs, 32 GB)** : 512×512, 4 étapes — **> 77 min sans terminer**
+  (arrêté ; bf16 sans accélération sur M1, exécution mono-thread une grande
+  partie du temps). Référence FastFlowLM Zen 5 + NPU : **32 s** la même image.
+  Matériels différents : comparaison d'ordre de grandeur, pas un face-à-face —
+  le CPU pur sans bf16 tensor est hors jeu pour ce modèle.
