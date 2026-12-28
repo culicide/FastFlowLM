@@ -117,7 +117,7 @@ std::vector<std::uint8_t> Flux2Engine::generate(std::uint64_t seed) {
 
     // 4. VAE decode -> [0,1] -> 8-bit interleaved RGB.
     std::vector<float> rgb_planar;
-    vae_.decode(z_vae.data(), 32, 32, rgb_planar);
+    vae_.decode(z_vae.data(), 64, 64, rgb_planar);
     VaeDecoder::to_image_01(rgb_planar);
     std::vector<std::uint8_t> rgb(static_cast<std::size_t>(512) * 512 * 3);
     for (int y = 0; y < 512; ++y)
