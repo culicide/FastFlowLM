@@ -93,6 +93,12 @@ void f32_to_bf16(const float* src, std::uint16_t* dst, std::size_t n) {
 // context_embedder / proj_out (img_in / txt_in / final_layer) in bf16.
 static int g_bfp16 = 0;
 static int g_bfp16_keep_io = 0;
+// WP3.4 hybrid: double-stream blocks stay on CPU AVX-512 (their joint attention
+// error propagates 1:1 to the output, unlike single blocks where the gated
+// residual attenuates it); single blocks run on the NPU. FLM_FLUX2_NPU_HYBRID=1.
+static int g_npu_hybrid = 0;
+static int g_npu_off = 0;  // set while a CPU-only region runs
+static int g_npu_no_attn = 0;  // FLM_FLUX2_NPU_NOATTN=1: GEMMs on NPU, attention on CPU
 
 static void bfp16_quant(float* x, std::size_t n) {
     for (std::size_t b = 0; b + 8 <= n; b += 8) {
@@ -129,7 +135,7 @@ void linear_f(std::vector<float>& out, int M, int N, int K, const float* A, cons
               bool exempt = false) {
     out.resize(static_cast<std::size_t>(M) * N);
 #ifdef FLM_FLUX2_NPU
-    if (flux2_npu_active() && flux2_npu_gemm(A, M, W, N, K, out.data())) return;  // bf16-grid out
+    if (!g_npu_off && flux2_npu_active() && flux2_npu_gemm(A, M, W, N, K, out.data())) return;  // bf16-grid out
 #endif
     if (g_bfp16 && !(exempt && g_bfp16_keep_io)) {
         std::vector<float> aq(A, A + static_cast<std::size_t>(M) * K);
@@ -199,7 +205,7 @@ void swiglu(const float* in, int M, int H, std::vector<float>& out) {
 /// q,k,v: [S, 3072] token-major (heads interleaved). out: [S, 3072].
 void joint_attention(float* out, const float* q, const float* k, const float* v, int S) {
 #ifdef FLM_FLUX2_NPU
-    if (flux2_npu_active() && flux2_npu_attention(out, q, k, v, S)) return;
+    if (!g_npu_off && !g_npu_no_attn && flux2_npu_active() && flux2_npu_attention(out, q, k, v, S)) return;
 #endif
     const float scale = 1.0f / std::sqrt(static_cast<float>(D::kHeadDim));
     std::vector<float> qh(static_cast<std::size_t>(S) * D::kHeadDim),
@@ -307,6 +313,8 @@ void DitModel::load(const std::string& dir) {
     mf >> man;
     if (const char* e = std::getenv("FLM_FLUX2_BFP16"); e && *e == '1') g_bfp16 = 1;
     if (const char* e = std::getenv("FLM_FLUX2_BFP16_KEEP_IO"); e && *e == '1') g_bfp16_keep_io = 1;
+    if (const char* e = std::getenv("FLM_FLUX2_NPU_HYBRID"); e && *e == '1') g_npu_hybrid = 1;
+    if (const char* e = std::getenv("FLM_FLUX2_NPU_NOATTN"); e && *e == '1') g_npu_no_attn = 1;
     const std::string dt = man["dtype"].get<std::string>();
     if (dt != "bf16" && dt != "bfp16")  // bfp16 = values pre-rounded to the grid, stored as bf16 bits
         throw std::runtime_error("flux2_dit: manifest dtype must be bf16 or bfp16");
@@ -391,6 +399,7 @@ void DitModel::step(const std::uint16_t* latents, const std::uint16_t* prompt_em
     std::vector<float> a, b, c, d, e, f, g;
 
     // ---- 5. double-stream blocks
+    g_npu_off = g_npu_hybrid;  // hybrid: double blocks on CPU (see WP3.4)
     for (int blk = 0; blk < D::kDoubleBlocks; ++blk) {
         const std::string p = "transformer_blocks." + std::to_string(blk) + ".";
         const float* mi = mod_img.data();  // sets: [msa, mlp] of (shift,scale,gate)
@@ -459,6 +468,7 @@ void DitModel::step(const std::uint16_t* latents, const std::uint16_t* prompt_em
     std::vector<float> x(D::kSeqLen * D::kDim);
     std::memcpy(x.data(), txt.data(), txt.size() * sizeof(float));
     std::memcpy(x.data() + static_cast<std::size_t>(D::kTxtLen) * D::kDim, img.data(), img.size() * sizeof(float));
+    g_npu_off = 0;
     for (int blk = 0; blk < D::kSingleBlocks; ++blk) {
         const std::string p = "single_transformer_blocks." + std::to_string(blk) + ".";
         const float* ms = mod_single.data();  // (shift, scale, gate)

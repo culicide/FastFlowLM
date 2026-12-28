@@ -291,3 +291,52 @@ l'overhead CPU (packing activation par appel, assembly scalaire) ; (c) si
 nécessaire, garder les FF txt en bf16 CPU comme le fit KEEP_IO pour les
 projections. Le critère de bascule (§4.4) n'est donc PAS encore atteint :
 le backend NPU reste opt-in.
+
+## 8. Diagnostic dérive 4 pas (WP3.4 bis)
+
+### 8.1 Le FF K=9216 n'est pas en cause
+
+Matrice d'isolement sur le bloc double 0 (`block2_npu --ffin-cpu/--ffout-cpu/
+--attn-cpu/--outproj-cpu`), référence = run CPU bfp16 :
+
+| Config NPU | cos(img) | cos(txt) |
+|---|---|---|
+| tout NPU | 0,9996724 | 0,9999715 |
+| ff_in sur CPU | 0,9996749 | 0,9999721 |
+| ff_out K=9216 sur CPU | 0,9996753 | 0,9999717 |
+| **attention sur CPU** | **0,9999468** | 0,9999964 |
+| out-proj sur CPU | 0,9997004 | 0,9999713 |
+
+Aucun effet FF (ni bug de stride/découpage K=9216, ni saturation : le
+clamp haut de `encode_block` ne peut théoriquement pas se déclencher, et le
+[-128,127] est la plage voulue). Le coupable est l'**attention NPU** :
+cos(attn NPU, attn CPU-bfp16) = 0,99963 en bloc double (propagation 1:1 vers
+img_out) et 0,99856 en bloc single — ce dernier est *pire* mais atténué ~50×
+par le réservoir gate_msa (d'où le 0,99999 du jalon 4). Par tête :
+0,99938..0,99982, conforme au critère WP3.1 (≥ 0,9992, plafond bf16 des
+scores). C'est le plafond du kernel, pas un bug d'intégration.
+
+### 8.2 Configurations bout-en-bout (4 pas, seed 42)
+
+| Config | s/pas | total run | cos post_bn | PSNR | PNG max/mean /255 |
+|---|---|---|---|---|---|
+| tout NPU | 8,3–8,7 | 58 s | 0,9795 | 27,4 dB | 217 / 5,6 FAIL |
+| hybride double-CPU | 43 | 3 m 49 | 0,9829 | 28,4 dB | — |
+| **GEMM NPU + attn CPU** (`FLM_FLUX2_NPU_NOATTN=1`) | **17,6–18,5** | **1 m 45** | **0,9968** | **37,2 dB** | **82 / 1,73** (max à 2 de la cible 80) |
+
+La dérive résiduelle (post_bn 0,9968) vient du packer ebs8 7 bits effectifs
+vs simulation CPU 8 bits — plancher matériel du GEMM.
+
+### 8.3 Overhead de packing (réduit, mais n'était pas le goulot)
+
+- Cache d'activation packé dans le moteur (clé pointeur+m_pad+K + fingerprint
+  64 échantillons) : q/k/v et gate/up ne re-packent plus A.
+- `encode_blocks64` AVX-512 (8 blocs/64 valeurs par load, max d'exposant par
+  rotations `alignr` intra-lane 128 bits, mantisses en lanes 32 bits, RNE
+  identique) : **bit-exact vs scalaire sur 200k blocs aléatoires**, 65,7
+  Gval/s contre 0,91 Gval/s OMP scalaire (**72×**). Pièges corrigés en
+  cours : index immédiat de `extracti64x4`, exposant à masquer `&0xFF`,
+  octet d'exposant en troncature non signée, [-128,127] sans clamp bas.
+- Impact mesuré : pack_x n'était que ~20 ms/pas (0,1 %) ; gain total modeste
+  (8,5–9,3 → 8,3–8,7 s/pas). Le vrai coût restant : attention CPU (~10 s/pas
+  en NOATTN) et overhead par appel GEMM (BO+sync+unpack ~5 s/pas).

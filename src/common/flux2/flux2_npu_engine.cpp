@@ -188,26 +188,48 @@ bool flux2_npu_gemm(const float* A, int M, const float* W, int N, int K, float* 
         nchunks.emplace_back(n0, n);
         n0 += n;
     }
-    // pack A once (bf16 grid)
-    std::vector<bf16> ab(static_cast<size_t>(m_pad) * K);
+    // Pack A once (bf16 grid); shared across n-chunks and reused by the next
+    // call on the same activation (q/k/v, gate/up bursts) via a fingerprint.
+    static const float* cA = nullptr;
+    static int cM = 0, cK = 0;
+    static uint64_t cfp = 0;
+    static std::vector<uint8_t> cbuf;
+    auto fingerprint = [](const float* p, size_t n) {
+        uint64_t h = 1469598103934665603ull;
+        const size_t st = std::max<size_t>(1, n / 64);
+        for (size_t i = 0; i < n; i += st) {
+            uint32_t u; std::memcpy(&u, &p[i], 4);
+            h = (h ^ u) * 1099511628211ull;
+        }
+        return h;
+    };
+    const uint64_t fp = fingerprint(A, (size_t)M * K);
+    if (cA != A || cM != m_pad || cK != K || cfp != fp) {
+        std::vector<bf16> ab((size_t)m_pad * K);
 #pragma omp parallel for schedule(static)
-    for (size_t i = 0; i < static_cast<size_t>(M) * K; ++i) ab[i] = f2bf(A[i]);
-    for (int r = M; r < m_pad; ++r)
-        std::memset(&ab[static_cast<size_t>(r) * K], 0, K * 2);
+        for (size_t i = 0; i < (size_t)M * K; ++i) ab[i] = f2bf(A[i]);
+        for (int r = M; r < m_pad; ++r) std::memset(&ab[(size_t)r * K], 0, K * 2);
+        cbuf.resize(bfp16_gemm::x_bytes(m_pad, K));
+        pack_x(cbuf.data(), ab.data(), M, m_pad, K);
+        cA = A; cM = m_pad; cK = K; cfp = fp;
+    }
 
     const size_t w_nb_bytes = static_cast<size_t>(8) * kc * 2 * (bfp16_gemm::W_HALF_WORDS * 4);
+    const size_t xfull = bfp16_gemm::x_bytes(m_pad, K);
     for (int r0 = 0; r0 < m_pad; r0 += R_max * 256) {
         const int rows = std::min(R_max * 256, m_pad - r0);
         const int R = rows / 256;
-        // x buffer for this row chunk (packed layout)
-        std::vector<uint8_t> xb(bfp16_gemm::x_bytes(rows, K));
-        pack_x(xb.data(), ab.data() + static_cast<size_t>(r0) * K, std::min(rows, M - r0), rows, K);
+        // packed layout is contiguous per 16-row block: slice the cached buffer
+        const uint8_t* xchunk = cbuf.data() +
+                                (size_t)(r0 / 16) * kc * (bfp16_gemm::X_BLOCK_WORDS * 4);
+        const size_t xbytes = std::min(xfull - (size_t)(r0 / 16) * kc * (bfp16_gemm::X_BLOCK_WORDS * 4),
+                                       (size_t)rows * (kc * 128) * 9 / 8);
         for (auto [n0, n] : nchunks) {
             GemmApp* ga = g_eng->get_app(R, K, n, stream);
-            auto bx = ga->app.create_bo_buffer<uint8_t>(xb.size());
+            auto bx = ga->app.create_bo_buffer<uint8_t>(xbytes);
             auto bw = ga->app.create_bo_buffer<uint8_t>(w_nb_bytes * (n / 1024));
             auto by = ga->app.create_bo_buffer<bf16>(static_cast<size_t>(rows) * n);
-            std::memcpy(bx.data(), xb.data(), xb.size());
+            std::memcpy(bx.data(), xchunk, xbytes);
             // packed layout is contiguous per nb block: slice [n0/1024, (n0+n)/1024)
             std::memcpy(bw.data(), ent->packed.data() + w_nb_bytes * (n0 / 1024), bw.size());
             std::fill(by.data(), by.data() + by.size(), bf16{0});
