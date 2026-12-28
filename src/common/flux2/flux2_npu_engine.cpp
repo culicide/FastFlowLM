@@ -143,7 +143,8 @@ void lazy_init() {
         g_init_ok = true;
         std::fprintf(stderr, "flux2_npu: engine active (gemm=%s attn=%s)\n", gx, ax ? ax : "cpu");
     } catch (const std::exception& e) {
-        std::fprintf(stderr, "flux2_npu: init failed: %s\n", e.what());
+        std::fprintf(stderr,
+                     "[WARN] flux2_npu: NPU unavailable, falling back to CPU (%s)\n", e.what());
         g_eng = nullptr;
     }
 }
