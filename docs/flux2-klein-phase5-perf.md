@@ -119,3 +119,44 @@ benchmark vs diffusers ; docs utilisateur.
 
 texte 2,8 s + DiT 4×6,8 s + VAE 2,0 s ≈ **32 s** ; premier run après boot ≈ 33 s
 (chargement ~1 s via cache).
+
+### WP5.3 — Préfixe texte : **partiel** (packA 1,05 → 0,72 s)
+
+- Diagnostic (`FLM_NPU_GEMM_TIMING=1`, phases par GEMM) sur le préfixe (108 gemms) :
+  packA 1,05 s (dont f2bf 0,5), copyx 0,01, copyw 0,25, run NPU 0,28-0,37, out 0,57.
+- `129e9f4` : conversion bf16 fondue dans `pack_x_f32` (le buffer `ab` par appel
+  disparaît) + `bf2f_row` AVX-512 pour la sortie : packA **0,72 s**, cos
+  0,999502 inchangé. Préfixe ~3,7 s (variance machine ±10 %).
+- Cible 1,5 s non atteinte : le non-GEMM (~1,9 s : attention CPU, rope,
+  activations) domine ; copyw (0,25 s) ne se gagne que par BO userptr sur le
+  mmap (XRT le permet, `xrt::bo(hwctx, ptr, ...)`) — gain estimé < 0,5 s,
+  non fait. **Reste identifié, rentabilité faible.**
+
+### WP5.4 — Sonde DiT : dispatch XRT **non** limitant (CLOSES, sans optimisation)
+
+- Step 1 DiT (6,4 s, ~100 gemms) : packA 0,42, copyx 0,03, copyw 0,28,
+  **run 0,48** (create_run+start+wait+sync inclus), out 0,77. Le dispatch XRT
+  est noyé dans le run ; le vrai goulot est l'**attention CPU jointe**
+  (~4,6 s/step, séq 1536) hors périmètre de la sonde. Pas de gain simple →
+  rien optimisé, conformément au mandat.
+
+### WP5.5 — Multi-résolutions, tuilage VAE, CLI (CLOSES)
+
+- **Multi-résolutions** (`03ecd6d`) : `step()` prend `img_len` runtime ;
+  `generate(seed, prompt, w, h)` — multiples de 16 dans [256, 1536]. img_ids
+  construits à la volée (cartesian_prod 4 axes, formule HF) ; schedule Euler
+  calculé : `linspace(1, 1/steps)` + shift exponentiel `compute_empirical_mu`
+  (port **bit-exact** vs golden à 512). Garde NPU : attention xclbin réservée
+  à la géométrie 1536 ; GEMM M≥256 ⇒ min 256×256 px.
+  Gates : run_test 512 ALL PASS (mean 5,335, PSNR 27,13) ; 768×768 (52 s),
+  1024×576 (51 s), 1024×1024 (92 s) — images valides, non-carré OK.
+- **Tuilage VAE** (`2b66892`) : `FLM_VAE_TILE=<px latent>` (+`_HALO`, défaut 8) :
+  tuiles chevauchantes à halo, fenêtre linéaire, GN/attention par tuile
+  (approximation, comme diffusers). Défaut sans env : chemin bit-identique.
+  1024×1024 : pic RSS **16,0 → 10,8 GB**, aucune couture visible (PSNR 29,5 dB
+  vs décodage complet, mean 6,9/255).
+- **CLI `flm image`** (`9a566d9`) : `flm image "<prompt>" [--size WxH] [--seed N]
+  [-o out.png]`, moteur in-process via `FLM_FLUX2_ASSETS` (pattern `flm tts`).
+  Corps `run_image` vérifié en `-fsyntax-only` contre les vraies en-têtes
+  (le conteneur aie-build n'a pas boost/curl pour builder le binaire complet).
+- **Benchmark diffusers CPU** : voir tableau ci-dessous.

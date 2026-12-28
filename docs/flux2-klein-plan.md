@@ -171,9 +171,13 @@ prefill 2,8–5 s, prompt libre validé en HTTP.
 WP5.1 **CLOSES** : VAE 6,3 → 1,97 s (conv implicit-GEMM fp32 puis noyau
 dpbf16, gate standalone 73 dB). WP5.2 **CLOSES** : chargement à froid
 19,3 s → ~1 s (cache disque packé `packv1.bin` mmap + fp32 2-D libéré,
-RSS 24 → 10,6 GB). Reste : WP5.3 texte 2,8 → 1,5 s ; WP5.4 stretch DiT ;
-WP5.5 polish (VAE par tuiles 1024×1024+, `--size` multiples de 16,
-benchmark diffusers, `flm image` CLI, docs).
+RSS 24 → 10,6 GB). WP5.3 **partiel** : conversion bf16 fondue dans pack_x +
+sortie AVX-512 (packA 1,05 → 0,72 s) ; cible 1,5 s non atteinte (non-GEMM
+~1,9 s dominant). WP5.4 **CLOSES sans code** : la sonde montre run NPU 0,48 s
+sur 6,4 s/step — dispatch non limitant, attention CPU goulot. WP5.5 **CLOSES** :
+multi-résolutions (multiples de 16, [256, 1536], img_ids + shift mu calculés,
+bit-exact au golden 512), tuilage VAE opt-in (`FLM_VAE_TILE`, −5,2 GB à 1024²),
+CLI `flm image`, benchmark diffusers CPU, docs.
 
 ## 3. Risques identifiés
 
