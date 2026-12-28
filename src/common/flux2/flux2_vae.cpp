@@ -25,6 +25,30 @@
 namespace flm::flux2 {
 namespace {
 
+static const bool g_conv_selfcheck = getenv("FLM_CONV_SELFCHECK") != nullptr;
+static const bool g_conv_timing = getenv("FLM_CONV_TIMING") != nullptr;
+static std::atomic<double> g_conv_seconds{0.0};
+static std::atomic<double> g_gn_seconds{0.0};
+static std::atomic<double> g_silu_seconds{0.0};
+static std::atomic<double> g_misc_seconds{0.0};
+struct StageTimer {
+    std::atomic<double>& dst;
+    std::chrono::steady_clock::time_point t0{std::chrono::steady_clock::now()};
+    explicit StageTimer(std::atomic<double>& d) : dst(d) {}
+    ~StageTimer() { dst += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); }
+};
+
+/// Reusable scratch slots: decode() is serialized (engine mutex); per-call
+/// std::vector buffers were faulting ~2 GB of fresh pages per decode.
+/// resize() zero-fills only on growth and every buffer is fully written
+/// before it is read.
+float* use(int i, size_t n) {
+    static std::vector<std::vector<float>> s(16);
+    auto& v = s[i];
+    if (v.size() < n) v.resize(n);
+    return v.data();
+}
+
 /// Run fn(i) for i in [0, n) on hardware threads (chunked, no OpenMP dependency).
 void parallel_for(int n, const std::function<void(int)>& fn) {
     unsigned hw = std::thread::hardware_concurrency();
@@ -69,6 +93,8 @@ inline float dot_portable(const float* __restrict a, const float* __restrict b, 
 #endif
 
 void silu_inplace(float* data, size_t n) {
+    struct G { std::chrono::steady_clock::time_point t0{std::chrono::steady_clock::now()};
+               ~G() { if (g_conv_timing) g_silu_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); } } gtimer;
     parallel_for(static_cast<int>((n + 8191) / 8192), [&](int blk) {
         const size_t lo = static_cast<size_t>(blk) * 8192, hi = std::min(n, lo + 8192);
         for (size_t i = lo; i < hi; ++i) data[i] = data[i] / (1.f + std::exp(-data[i]));
@@ -79,6 +105,8 @@ void silu_inplace(float* data, size_t n) {
 /// eps=1e-6: the FLUX.2 VAE passes resnet_eps=1e-6 to every GroupNorm
 /// (resnets, mid attention group_norm, conv_norm_out) — verified against diffusers.
 void groupnorm(float* x, int C, int64_t HW, int g, const float* w, const float* b, float eps = 1e-6f) {
+    struct G { std::chrono::steady_clock::time_point t0{std::chrono::steady_clock::now()};
+               ~G() { if (g_conv_timing) g_gn_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); } } gtimer;
     const int cpg = C / g;
     parallel_for(g, [&](int gi) {
         const float* wp = w + gi * cpg;
@@ -158,9 +186,6 @@ void conv2d_generic(float* y, const float* x, const float* w, const float* bias,
 }
 
 #if defined(__AVX512F__)
-static const bool g_conv_selfcheck = getenv("FLM_CONV_SELFCHECK") != nullptr;
-static const bool g_conv_timing = getenv("FLM_CONV_TIMING") != nullptr;
-static std::atomic<double> g_conv_seconds{0.0};
 /// Pack W [N,K] row-major into Bp[k][nb][16] = W[nb*16+j][k], zero-padded in N.
 /// Enables the implicit-GEMM conv: one zmm load of Bp feeds 16 FMAs.
 void pack_wt(const float* W, int N, int K, std::vector<float>& Bp, int& NB) {
@@ -293,22 +318,23 @@ void conv2d(float* y, const float* x, const float* w, const float* bias,
 void resnet_block(WeightSet& w, const std::string& p, const float* x, float* y,
                   int Ci, int Co, int H, int W) {
     const int64_t HW = static_cast<int64_t>(H) * W;
-    std::vector<float> h(x, x + static_cast<size_t>(Ci) * HW);
-    groupnorm(h.data(), Ci, HW, 32, w.ptr(p + ".norm1.weight"), w.ptr(p + ".norm1.bias"));
-    silu_inplace(h.data(), h.size());
-    std::vector<float> out(static_cast<size_t>(Co) * HW);
-    conv2d(out.data(), h.data(), w.ptr(p + ".conv1.weight"), w.ptr(p + ".conv1.bias"), Ci, Co, H, W, 3, 1);
-    groupnorm(out.data(), Co, HW, 32, w.ptr(p + ".norm2.weight"), w.ptr(p + ".norm2.bias"));
-    silu_inplace(out.data(), out.size());
-    std::vector<float> out2(static_cast<size_t>(Co) * HW);
-    conv2d(out2.data(), out.data(), w.ptr(p + ".conv2.weight"), w.ptr(p + ".conv2.bias"), Co, Co, H, W, 3, 1);
+    float* h = use(0, static_cast<size_t>(Ci) * HW);
+    std::memcpy(h, x, static_cast<size_t>(Ci) * HW * sizeof(float));
+    groupnorm(h, Ci, HW, 32, w.ptr(p + ".norm1.weight"), w.ptr(p + ".norm1.bias"));
+    silu_inplace(h, static_cast<size_t>(Ci) * HW);
+    float* out = use(1, static_cast<size_t>(Co) * HW);
+    conv2d(out, h, w.ptr(p + ".conv1.weight"), w.ptr(p + ".conv1.bias"), Ci, Co, H, W, 3, 1);
+    groupnorm(out, Co, HW, 32, w.ptr(p + ".norm2.weight"), w.ptr(p + ".norm2.bias"));
+    silu_inplace(out, static_cast<size_t>(Co) * HW);
+    float* out2 = use(2, static_cast<size_t>(Co) * HW);
+    conv2d(out2, out, w.ptr(p + ".conv2.weight"), w.ptr(p + ".conv2.bias"), Co, Co, H, W, 3, 1);
     if (w.has(p + ".conv_shortcut.weight")) {
-        std::vector<float> sc(static_cast<size_t>(Co) * HW);
-        conv2d(sc.data(), x, w.ptr(p + ".conv_shortcut.weight"), w.ptr(p + ".conv_shortcut.bias"),
+        float* sc = use(3, static_cast<size_t>(Co) * HW);
+        conv2d(sc, x, w.ptr(p + ".conv_shortcut.weight"), w.ptr(p + ".conv_shortcut.bias"),
                Ci, Co, H, W, 1, 0);
-        add_into(y, sc.data(), out2.data(), static_cast<size_t>(Co) * HW);
+        add_into(y, sc, out2, static_cast<size_t>(Co) * HW);
     } else {
-        add_into(y, x, out2.data(), static_cast<size_t>(Co) * HW);
+        add_into(y, x, out2, static_cast<size_t>(Co) * HW);
     }
 }
 
@@ -316,37 +342,42 @@ void resnet_block(WeightSet& w, const std::string& p, const float* x, float* y,
 /// (UNetMidBlock2D passes attention_head_dim=block_out_channels[-1]) -> softmax
 /// (scale 1/sqrt(512), fp32) -> to_out, residual. x is [C][HW] CHW, updated in place.
 void mid_attention(WeightSet& w, float* x, int C, int HW) {
+    StageTimer tm(g_misc_seconds);
     const std::string p = "decoder.mid_block.attentions.0";
-    std::vector<float> xn(x, x + static_cast<size_t>(C) * HW);
-    groupnorm(xn.data(), C, HW, 32, w.ptr(p + ".group_norm.weight"), w.ptr(p + ".group_norm.bias"));
+    float* xn = use(4, static_cast<size_t>(C) * HW);
+    std::memcpy(xn, x, static_cast<size_t>(C) * HW * sizeof(float));
+    groupnorm(xn, C, HW, 32, w.ptr(p + ".group_norm.weight"), w.ptr(p + ".group_norm.bias"));
     // x is [C][HW]; GEMM wants rows=tokens: build token-major [HW][C]
-    std::vector<float> tok(static_cast<size_t>(HW) * C);
-    for (int c = 0; c < C; ++c)
+    float* tok = use(5, static_cast<size_t>(HW) * C);
+    parallel_for(C, [&](int c) {
         for (int t = 0; t < HW; ++t) tok[static_cast<size_t>(t) * C + c] = xn[static_cast<int64_t>(c) * HW + t];
-    std::vector<float> q(static_cast<size_t>(HW) * C), k(static_cast<size_t>(HW) * C),
-        v(static_cast<size_t>(HW) * C);
-    gemm_at(q.data(), HW, C, C, tok.data(), w.ptr(p + ".to_q.weight"), w.ptr(p + ".to_q.bias"));
-    gemm_at(k.data(), HW, C, C, tok.data(), w.ptr(p + ".to_k.weight"), w.ptr(p + ".to_k.bias"));
-    gemm_at(v.data(), HW, C, C, tok.data(), w.ptr(p + ".to_v.weight"), w.ptr(p + ".to_v.bias"));
+    });
+    float* q = use(6, static_cast<size_t>(HW) * C);
+    float* k = use(7, static_cast<size_t>(HW) * C);
+    float* v = use(8, static_cast<size_t>(HW) * C);
+    gemm_at(q, HW, C, C, tok, w.ptr(p + ".to_q.weight"), w.ptr(p + ".to_q.bias"));
+    gemm_at(k, HW, C, C, tok, w.ptr(p + ".to_k.weight"), w.ptr(p + ".to_k.bias"));
+    gemm_at(v, HW, C, C, tok, w.ptr(p + ".to_v.weight"), w.ptr(p + ".to_v.bias"));
     const float scale = 1.0f / std::sqrt(static_cast<float>(C));
-    std::vector<float> attn(static_cast<size_t>(HW) * HW);
-    std::vector<float> v_t(static_cast<size_t>(C) * HW);  // [C][HW] = v^T
-    for (int t = 0; t < HW; ++t)
-        for (int c = 0; c < C; ++c) v_t[static_cast<size_t>(c) * HW + t] = v[static_cast<size_t>(t) * C + c];
-    gemm_at(attn.data(), HW, HW, C, q.data(), k.data());  // scores [HW][HW]
-    for (int t = 0; t < HW; ++t) {
-        float* row = attn.data() + static_cast<size_t>(t) * HW;
+    float* attn = use(10, static_cast<size_t>(HW) * HW);
+    float* v_t = use(9, static_cast<size_t>(C) * HW);  // [C][HW] = v^T
+    parallel_for(C, [&](int c) {
+        for (int t = 0; t < HW; ++t) v_t[static_cast<size_t>(c) * HW + t] = v[static_cast<size_t>(t) * C + c];
+    });
+    gemm_at(attn, HW, HW, C, q, k);  // scores [HW][HW]
+    parallel_for(HW, [&](int t) {
+        float* row = attn + static_cast<size_t>(t) * HW;
         float mx = -std::numeric_limits<float>::infinity();
         for (int j = 0; j < HW; ++j) mx = std::max(mx, row[j]);
         double sum = 0.0;
         for (int j = 0; j < HW; ++j) { row[j] = std::exp((row[j] - mx) * scale); sum += row[j]; }
         const float inv = static_cast<float>(1.0 / sum);
         for (int j = 0; j < HW; ++j) row[j] *= inv;
-    }
-    std::vector<float> ao(static_cast<size_t>(HW) * C);
-    gemm_at(ao.data(), HW, C, HW, attn.data(), v_t.data());  // attn @ v
-    std::vector<float> proj(static_cast<size_t>(HW) * C);
-    gemm_at(proj.data(), HW, C, C, ao.data(), w.ptr(p + ".to_out.0.weight"), w.ptr(p + ".to_out.0.bias"));
+    });
+    float* ao = use(11, static_cast<size_t>(HW) * C);
+    gemm_at(ao, HW, C, HW, attn, v_t);  // attn @ v
+    float* proj = use(12, static_cast<size_t>(HW) * C);
+    gemm_at(proj, HW, C, C, ao, w.ptr(p + ".to_out.0.weight"), w.ptr(p + ".to_out.0.bias"));
     // proj [HW][C] -> CHW, residual add onto x
     parallel_for(C, [&](int c) {
         float* dst = x + static_cast<int64_t>(c) * HW;
@@ -354,9 +385,57 @@ void mid_attention(WeightSet& w, float* x, int C, int HW) {
     });
 }
 
+#if defined(__AVX512F__)
+/// C[M,N] = A[M,K] * B[N,K]^T + bias — 16x16 register-tiled GEMM (WP5.1):
+/// B packed [k][nb][16], 16 zmm accumulators over 16 A-rows, explicit FMAs.
+void gemm_fast(float* C, int M, int N, int K, const float* A, const float* B, const float* bias) {
+    std::vector<float> Bp;
+    int NB = 0;
+    pack_wt(B, N, K, Bp, NB);
+    std::vector<float> bpad(static_cast<size_t>(NB) * 16, 0.f);
+    if (bias) std::memcpy(bpad.data(), bias, N * sizeof(float));
+    const int mt = (M + 15) / 16;
+    parallel_for(mt, [&](int t) {
+        const int m0 = t * 16, mm = std::min(16, M - m0);
+        for (int nb = 0; nb < NB; ++nb) {
+            __m512 acc[16];
+            const __m512 b0 = _mm512_loadu_ps(bpad.data() + nb * 16);
+            for (int j = 0; j < 16; ++j) acc[j] = b0;
+            for (int kk = 0; kk < K; ++kk) {
+                const __m512 b = _mm512_loadu_ps(Bp.data() + (static_cast<size_t>(kk) * NB + nb) * 16);
+                const float* ac = A + static_cast<size_t>(m0) * K + static_cast<size_t>(kk);
+                for (int j = 0; j < 16; ++j)
+                    acc[j] = _mm512_fmadd_ps(_mm512_set1_ps(ac[static_cast<size_t>(j) * K]), b, acc[j]);
+            }
+            const int nmax = std::min(16, N - nb * 16);
+            if (nmax == 16 && mm == 16) {
+                for (int j = 0; j < 16; ++j)
+                    _mm512_storeu_ps(C + static_cast<size_t>(m0 + j) * N + nb * 16, acc[j]);
+            } else {  // ragged M or N edge: scalar scatter of the 16x16 block
+                alignas(64) float tmp[16][16];
+                for (int j = 0; j < 16; ++j) _mm512_store_ps(&tmp[j][0], acc[j]);
+                for (int j = 0; j < mm; ++j)
+                    for (int l = 0; l < nmax; ++l)
+                        C[static_cast<size_t>(m0 + j) * N + nb * 16 + l] = tmp[j][l];
+            }
+        }
+    });
+}
+#endif
+
 }  // namespace
 
 void gemm_at(float* C, int M, int N, int K, const float* A, const float* B, const float* bias) {
+#if defined(__AVX512F__)
+    // Fast path (WP5.1): same 16x16 micro-kernel as the conv — B packed to
+    // [k][nb][16], 16 zmm accumulators over 16 A-rows, explicit FMAs.
+    if (M >= 32 && K >= 16) {
+#if defined(__AVX512F__)
+        gemm_fast(C, M, N, K, A, B, bias);
+        return;
+#endif
+    }
+#endif
     const int rows = std::max(1, (M + kMBlock - 1) / kMBlock);
     parallel_for(rows, [&](int b) {
         const int m0 = b * kMBlock, m1 = std::min(M, m0 + kMBlock);
@@ -397,18 +476,22 @@ void VaeDecoder::to_image_01(std::vector<float>& rgb_pm1) {
 }
 
 void VaeDecoder::decode(const float* z, int lat_h, int lat_w, std::vector<float>& out) {
+    // Static ping-pong buffers: decode is serialized (engine mutex); reusing
+    // them avoids ~0.7 GB of page faults per call. Physical size >= logical.
+    static std::vector<float> x, y, buf, up, y2, out_r;
+    const auto rsz = [](std::vector<float>& v, size_t n) { if (v.size() < n) v.resize(n); };
     // post_quant_conv: 1x1 conv 32->32
-    std::vector<float> x(static_cast<size_t>(32) * lat_h * lat_w);
+    rsz(x, static_cast<size_t>(32) * lat_h * lat_w);
     conv2d(x.data(), z, w_.ptr("post_quant_conv.weight"), w_.ptr("post_quant_conv.bias"),
            32, 32, lat_h, lat_w, 1, 0);
     // conv_in: 3x3 32->512
-    std::vector<float> y(static_cast<size_t>(512) * lat_h * lat_w);
+    rsz(y, static_cast<size_t>(512) * lat_h * lat_w);
     conv2d(y.data(), x.data(), w_.ptr("decoder.conv_in.weight"), w_.ptr("decoder.conv_in.bias"),
            32, 512, lat_h, lat_w, 3, 1);
     x.swap(y);
     int C = 512, H = lat_h, W = lat_w;
     // mid block: resnet, attention, resnet (ping-pong buffers)
-    std::vector<float> buf(static_cast<size_t>(C) * H * W);
+    rsz(buf, static_cast<size_t>(C) * H * W);
     resnet_block(w_, "decoder.mid_block.resnets.0", x.data(), buf.data(), C, C, H, W);
     x.swap(buf);
     mid_attention(w_, x.data(), C, H * W);
@@ -422,16 +505,16 @@ void VaeDecoder::decode(const float* z, int lat_h, int lat_w, std::vector<float>
         const std::string p = "decoder.up_blocks." + std::to_string(b);
         int Ci = cfg.in;
         for (int r = 0; r < 3; ++r) {
-            std::vector<float> out_r(static_cast<size_t>(cfg.out) * H * W);
+            rsz(out_r, static_cast<size_t>(cfg.out) * H * W);
             resnet_block(w_, p + ".resnets." + std::to_string(r), x.data(), out_r.data(), Ci, cfg.out, H, W);
             x.swap(out_r);
             Ci = cfg.out;
         }
         if (cfg.upsample) {
             const int H2 = 2 * H, W2 = 2 * W;
-            std::vector<float> up(static_cast<size_t>(Ci) * H2 * W2);
+            rsz(up, static_cast<size_t>(Ci) * H2 * W2);
             upsample_nearest_2x(x.data(), up.data(), Ci, H, W);
-            std::vector<float> y2(static_cast<size_t>(Ci) * H2 * W2);
+            rsz(y2, static_cast<size_t>(Ci) * H2 * W2);
             conv2d(y2.data(), up.data(), w_.ptr(p + ".upsamplers.0.conv.weight"),
                    w_.ptr(p + ".upsamplers.0.conv.bias"), Ci, Ci, H2, W2, 3, 1);
             x.swap(y2);
@@ -442,10 +525,13 @@ void VaeDecoder::decode(const float* z, int lat_h, int lat_w, std::vector<float>
     // norm_out -> SiLU -> conv_out 128->3
     groupnorm(x.data(), C, static_cast<int64_t>(H) * W, 32,
               w_.ptr("decoder.conv_norm_out.weight"), w_.ptr("decoder.conv_norm_out.bias"));
-    silu_inplace(x.data(), x.size());
+    silu_inplace(x.data(), static_cast<size_t>(C) * H * W);
     out.assign(static_cast<size_t>(3) * H * W, 0.f);
     conv2d(out.data(), x.data(), w_.ptr("decoder.conv_out.weight"), w_.ptr("decoder.conv_out.bias"),
            C, 3, H, W, 3, 1);
+    if (g_conv_timing)
+        std::printf("[stages] conv=%.2fs gn=%.2fs silu=%.2fs attn=%.2fs\n", g_conv_seconds.load(),
+                    g_gn_seconds.load(), g_silu_seconds.load(), g_misc_seconds.load());
 }
 
 }  // namespace flm::flux2
