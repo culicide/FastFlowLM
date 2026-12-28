@@ -27,5 +27,26 @@ else()
     target_compile_options(test_flux2_dit_step PRIVATE -O3)
 endif()
 
+# NPU backend (WP3.4): -DFLUX2_NPU=ON -DFLUX2_XRT_ROOT=<xrt-root> -DFLUX2_KIT=<FLM_Xclbin>
+option(FLUX2_NPU "Enable NPU backend (XRT) for the flux2 DiT" OFF)
+if(FLUX2_NPU)
+    target_sources(test_flux2_dit_step PRIVATE "${FLM_SOURCE_DIR}/common/flux2/flux2_npu_engine.cpp")
+    target_compile_definitions(test_flux2_dit_step PRIVATE FLM_FLUX2_NPU)
+    target_compile_options(test_flux2_dit_step PRIVATE -fopenmp)
+    target_link_options(test_flux2_dit_step PRIVATE -fopenmp)
+    target_include_directories(test_flux2_dit_step PRIVATE
+        "${FLUX2_XRT_ROOT}/usr/include"
+        "${FLUX2_XRT_ROOT}/usr/include/xrt"
+        "${FLUX2_KIT}/host_common"
+        "${FLUX2_KIT}/host_common/npu_utils"
+        "${FLUX2_KIT}/bfp16_gemm/host"
+        "${FLUX2_KIT}/VisionAttention/hostAttention_whoel_array/host")
+    target_link_directories(test_flux2_dit_step PRIVATE "${FLUX2_XRT_ROOT}/usr/lib/x86_64-linux-gnu")
+    target_link_libraries(test_flux2_dit_step PRIVATE xrt_coreutil
+        "${FLUX2_XRT_ROOT}/usr/lib/x86_64-linux-gnu/libaiebu.a")
+    set_target_properties(test_flux2_dit_step PROPERTIES
+        BUILD_RPATH "${FLUX2_XRT_ROOT}/usr/lib/x86_64-linux-gnu")
+endif()
+
 enable_testing()
 add_test(NAME test_flux2_dit_step COMMAND test_flux2_dit_step)

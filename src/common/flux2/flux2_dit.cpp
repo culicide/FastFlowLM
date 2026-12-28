@@ -11,6 +11,9 @@
  * because every projection is bias-free and the padded prompt rows are zero.
  */
 #include "flux2_dit.hpp"
+#ifdef FLM_FLUX2_NPU
+#include "flux2_npu_engine.hpp"
+#endif
 
 #include <algorithm>
 #include <bit>
@@ -125,6 +128,9 @@ static bool bfp16_kept(const std::string& name) {
 void linear_f(std::vector<float>& out, int M, int N, int K, const float* A, const float* W,
               bool exempt = false) {
     out.resize(static_cast<std::size_t>(M) * N);
+#ifdef FLM_FLUX2_NPU
+    if (flux2_npu_active() && flux2_npu_gemm(A, M, W, N, K, out.data())) return;  // bf16-grid out
+#endif
     if (g_bfp16 && !(exempt && g_bfp16_keep_io)) {
         std::vector<float> aq(A, A + static_cast<std::size_t>(M) * K);
         bfp16_quant(aq.data(), aq.size());
@@ -192,6 +198,9 @@ void swiglu(const float* in, int M, int H, std::vector<float>& out) {
 /// Joint non-causal attention over S tokens, 24 heads of 128.
 /// q,k,v: [S, 3072] token-major (heads interleaved). out: [S, 3072].
 void joint_attention(float* out, const float* q, const float* k, const float* v, int S) {
+#ifdef FLM_FLUX2_NPU
+    if (flux2_npu_active() && flux2_npu_attention(out, q, k, v, S)) return;
+#endif
     const float scale = 1.0f / std::sqrt(static_cast<float>(D::kHeadDim));
     std::vector<float> qh(static_cast<std::size_t>(S) * D::kHeadDim),
         kh(static_cast<std::size_t>(S) * D::kHeadDim),
@@ -315,6 +324,12 @@ void DitModel::load(const std::string& dir) {
         dst.resize(numel);
         for (std::int64_t i = 0; i < numel; ++i) dst[i] = bf16_bits_to_f32(raw[i]);
         if (g_bfp16 && matrix && !bfp16_kept(name)) bfp16_quant(dst.data(), dst.size());
+#ifdef FLM_FLUX2_NPU
+        if (info["shape"].size() == 2)
+            flux2_npu_register_weight(name, dst.data(),
+                                      static_cast<int>(info["shape"][0].get<int64_t>()),
+                                      static_cast<int>(info["shape"][1].get<int64_t>()));
+#endif
     }
     loaded_ = true;
 }
@@ -450,8 +465,10 @@ void DitModel::step(const std::uint16_t* latents, const std::uint16_t* prompt_em
         if (blk == 0) dump_dbg(debug_dir, "06a_x_in", x);
         a = x; layer_norm_rows(a.data(), D::kSeqLen, D::kDim, D::kEps);
         modulate(a.data(), D::kSeqLen, D::kDim, ms + D::kDim, ms);
+        if (blk == 0) dump_dbg(debug_dir, "06f_a", a);
         linear_f(b, D::kSeqLen, 3 * D::kDim + 2 * D::kMlpInner, D::kDim, a.data(),
                  W(w, p + "attn.to_qkv_mlp_proj.weight"));
+        if (blk == 0) dump_dbg(debug_dir, "06g_b", b);
         // split qkv | mlp
         std::vector<float> q(D::kSeqLen * D::kDim), k(D::kSeqLen * D::kDim), v(D::kSeqLen * D::kDim);
         for (int s = 0; s < D::kSeqLen; ++s) {

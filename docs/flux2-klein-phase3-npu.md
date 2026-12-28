@@ -230,3 +230,64 @@ itération du backend.
    dpbf16 CPU) et WP3.1 compilable hors cible (aiecc sur poste dev Linux).
 
 Critère global Phase 3 : `curl seed=42` → PNG ≤ 80/255 max en < 60 s sur Zen 5.
+
+## 7. Jalons WP3.3 / WP3.4 (2026-08-02)
+
+### 7.1 Harnais de bloc 100 % NPU (`tools/flux2_npu/`)
+
+`block_npu.cpp` (bloc single 0) et `block2_npu.cpp` (bloc double 0) exécutent
+toute la math du bloc sur le NPU : GEMM via `bfp16_gemm.xclbin` (découpage
+N≤8192/call pour le stride y, stream K>3072 avec kc×R≤256, M-split 512),
+attention via `attention_bf16.xclbin` avec invariant V=0 strict sur les lignes
+paddées 1536..4095. Helpers partagés dans `flux2_npu_common.hpp`.
+
+Résultats (vs run CPU bfp16 de référence, dumps `blk_ref`) :
+
+| Bloc | critère | mesuré | verdict |
+|---|---|---|---|
+| single 0 (GEMM1+attn+GEMM2 NPU) | cos ≥ 0,999 | **0,9999931** | PASS |
+| double 0 img (6 qkv+attn+out+2 FF NPU) | cos ≥ 0,999 | **0,9996724** | PASS |
+| double 0 txt | cos ≥ 0,999 | **0,9999715** | PASS |
+
+Latence warm bloc double : pre 7 ms + qkv 138 ms + attn 61 ms + out 61 ms +
+FF 283 ms ≈ 450 ms (overhead CPU de packing/assembly inclus ; le GEMM seul
+vaut ~1,5 ms par 3072³). Bugs corrigés au passage : offsets manifest en
+éléments (seekg×2), capture `[&]` de la variable de boucle dans un
+`parallel_for` copié, `add_gated` écrasant l'entrée du pass suivant.
+
+### 7.2 Backend NPU du DiT (`src/common/flux2/flux2_npu_engine.{hpp,cpp}`)
+
+Moteur activé par `FLM_FLUX2_NPU=1` (+ chemins xclbin dans
+`FLM_FLUX2_NPU_GEMM_XCLBIN`/`FLM_FLUX2_NPU_ATTN_XCLBIN`). Accroches dans
+`flux2_dit.cpp` : `linear_f` tente le NPU (poids pré-packés au chargement,
+indexés par pointeur ; repli CPU si N%1024≠0, K%128≠0 ou M<256 — proj_out,
+timestep et norm_out restent CPU) ; `joint_attention` tente le NPU (S=1536).
+Build : `-DFLUX2_NPU=ON -DFLUX2_XRT_ROOT=<root> -DFLUX2_KIT=<FLM_Xclbin>`.
+
+Run complet 4 pas (`test_flux2_dit_step`, seed 42, bfp16+npu) :
+
+| étape | cos dit_out | cos latents | temps/pas |
+|---|---|---|---|
+| 1 | 0,99867 | 0,9999946 | 9,3 s |
+| 2 | 0,99134 | 0,9999222 | 9,2 s |
+| 3 | 0,98692 | 0,9990292 | 8,7 s |
+| 4 | 0,97881 | 0,9794509 | 8,5 s |
+
+post_bn cos = 0,97951. VAE CPU (6,4 s) : **PSNR 27,4 dB**, max|d| = 0,85
+(échelle 0..1). Total run test : **58 s** (dont 13 s chargement + packing).
+
+`run_test.sh` HTTP (`build-http` avec FLUX2_NPU=1) : validation 7/7 PASS,
+génération HTTP 200, PNG 314 Ko, **temps total 57 s** ; PNG vs golden
+max|d| = 217/255, mean 5,6/255 → hors tolérance (80/3,0) : FAIL assumé.
+
+### 7.3 Verdict et reste
+
+Le chemin 100 % NPU est **fonctionnel de bout en bout** et 10× plus rapide
+(57 s contre ~10 min CPU). La qualité reste sous la cible : la dérive vient
+surtout du bloc double (cos 0,99967, FF en particulier) et s'accumule sur
+4 pas. Pistes : (a) comprendre l'écart single (0,99999) vs double (0,99967) —
+suspect n°1 le ff N-split/precision 7-bit du packer sur K=9216 ; (b) réduire
+l'overhead CPU (packing activation par appel, assembly scalaire) ; (c) si
+nécessaire, garder les FF txt en bf16 CPU comme le fit KEEP_IO pour les
+projections. Le critère de bascule (§4.4) n'est donc PAS encore atteint :
+le backend NPU reste opt-in.

@@ -41,11 +41,12 @@ std::vector<float> load_f32(const std::string& path, size_t n) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string weights_dir, golden_dir;
+    std::string weights_dir, golden_dir, latents_path;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--weights" && i + 1 < argc) weights_dir = argv[++i];
         else if (a == "--golden" && i + 1 < argc) golden_dir = argv[++i];
+        else if (a == "--latents" && i + 1 < argc) latents_path = argv[++i];  // decode custom latents (WP3.4 chaining)
     }
     if (weights_dir.empty() || golden_dir.empty()) {
         std::printf("usage: %s --weights <flux2_vae_f32 dir> --golden <flux2_golden dir>\n", argv[0]);
@@ -59,7 +60,8 @@ int main(int argc, char** argv) {
     vae.load(weights_dir);
     double t_load = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
 
-    auto z = load_bf16_as_f32(golden_dir + "/latents_post_bn.bin", static_cast<size_t>(CH) * LH * LW);
+    auto z = load_bf16_as_f32(latents_path.empty() ? golden_dir + "/latents_post_bn.bin" : latents_path,
+                              static_cast<size_t>(CH) * LH * LW);
     const auto ref = load_f32(golden_dir + "/image_pt.bin", static_cast<size_t>(3) * H * W);
 
     std::vector<float> rgb;

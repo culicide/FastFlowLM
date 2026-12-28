@@ -1,0 +1,277 @@
+// flux2_npu_engine.cpp — see flux2_npu_engine.hpp.
+// Proven patterns from tools/flux2_npu/block_npu.cpp / block2_npu.cpp (WP3.3).
+#include "flux2_npu_engine.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <tuple>
+#include <unordered_map>
+
+#include "npu_utils/npu_utils.hpp"
+#include "AttentionRumtimeSequence.hpp"
+#include "pack_bfp16.hpp"
+#include "seq_gen.hpp"
+
+namespace flm::flux2 {
+namespace {
+
+using bf16 = std::uint16_t;
+constexpr int kHeads = 24, kDH = 128;
+
+inline bf16 f2bf(float f) {
+    std::uint32_t x;
+    std::memcpy(&x, &f, 4);
+    x += 0x7FFFu + ((x >> 16) & 1u);
+    return static_cast<bf16>(x >> 16);
+}
+inline float bf2f(bf16 u) {
+    std::uint32_t x = static_cast<std::uint32_t>(u) << 16;
+    float f;
+    std::memcpy(&f, &x, 4);
+    return f;
+}
+
+void pack_x(uint8_t* dst, const bf16* x, int M, int m_pad, int K) {
+    const int KC = K / 128;
+#pragma omp parallel for
+    for (int r = 0; r < m_pad; r++)
+        for (int k8 = 0; k8 < K / 8; k8++) {
+            const int kc = k8 / 16, kt = k8 % 16;
+            uint8_t* o = dst + (((size_t)(r / 16) * KC + kc) * bfp16_gemm::X_BLOCK_WORDS * 4) +
+                         kt * 144 + ((r % 16) / 8) * 72 + (r % 8) * 9;
+            if (r < M) pack_bfp16::encode_block(o, &x[(size_t)r * K + 8 * k8]);
+            else std::memset(o, 0, 9);
+        }
+}
+
+void pack_w(uint8_t* dst, const bf16* w, int N, int K) {
+    const int KC = K / 128;
+    const size_t half_bytes = bfp16_gemm::W_HALF_WORDS * 4;
+#pragma omp parallel for
+    for (int n = 0; n < N; n++) {
+        const int nb = n / 1024, col = (n / 128) % 8, h = (n / 64) % 2, jp = (n / 16) % 4,
+                  j = (n / 8) % 2, c8 = n % 8;
+        for (int kc = 0; kc < KC; kc++) {
+            uint8_t* chunk = dst + ((((size_t)nb * 8 + col) * KC + kc) * 2 + h) * half_bytes;
+            for (int kt = 0; kt < 16; kt++)
+                pack_bfp16::encode_block(chunk + ((jp * 16 + kt) * 2 + j) * 72 + c8 * 9,
+                                         &w[(size_t)n * K + kc * 128 + kt * 8]);
+            std::memset(chunk + 9216 + 2 * (n % 64), 0, 2);  // Klein has no bias
+        }
+    }
+}
+
+struct GemmApp {
+    npu_app app;
+    bfp16_gemm::call_t call;
+    GemmApp(npu_app_manager* mgr, int R, int K, int N, bool stream)
+        : app(mgr->create_app()), call{static_cast<uint32_t>(R), static_cast<uint32_t>(K / 128),
+                                       static_cast<uint32_t>(N / 1024), static_cast<uint32_t>(N), 0} {
+        call.stream = stream;
+        bfp16_gemm::gen_gemm(app.seq(), call);
+    }
+};
+
+struct WEnt {
+    std::vector<uint8_t> packed;  // full [N,K] packed layout
+    int N = 0, K = 0;
+};
+
+struct Engine {
+    xrt::device dev{0};
+    npu_xclbin_manager mgr{npu_device::device_npu2, &dev, false};
+    npu_app_manager* gm = nullptr;
+    npu_app_manager* am = nullptr;
+    std::unordered_map<const float*, WEnt> by_ptr;
+    std::mutex mu;
+    std::map<std::tuple<int, int, int, bool>, std::unique_ptr<GemmApp>> apps;
+
+
+    GemmApp* get_app(int R, int K, int N, bool stream) {
+        std::lock_guard<std::mutex> lk(mu);
+        auto key = std::make_tuple(R, K, N, stream);
+        auto it = apps.find(key);
+        if (it != apps.end()) return it->second.get();
+        auto up = std::make_unique<GemmApp>(gm, R, K, N, stream);
+        auto* raw = up.get();
+        apps[key] = std::move(up);
+        return raw;
+    }
+};
+
+Engine* g_eng = nullptr;
+std::once_flag g_once;
+bool g_init_ok = false;
+
+int env_int(const char* n, int d) {
+    const char* e = std::getenv(n);
+    return e && *e ? std::atoi(e) : d;
+}
+
+void lazy_init() {
+    if (!(env_int("FLM_FLUX2_NPU", 0) == 1)) return;
+    const char* gx = std::getenv("FLM_FLUX2_NPU_GEMM_XCLBIN");
+    const char* ax = std::getenv("FLM_FLUX2_NPU_ATTN_XCLBIN");
+    if (!gx || !ax) {
+        std::fprintf(stderr, "flux2_npu: FLM_FLUX2_NPU_GEMM_XCLBIN/ATTN_XCLBIN required\n");
+        return;
+    }
+    try {
+        g_eng = new Engine();
+        g_eng->gm = g_eng->mgr.register_xclbin(gx);
+        g_eng->am = g_eng->mgr.register_xclbin(ax);
+        g_init_ok = true;
+        std::fprintf(stderr, "flux2_npu: engine active (gemm=%s attn=%s)\n", gx, ax);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "flux2_npu: init failed: %s\n", e.what());
+        g_eng = nullptr;
+    }
+}
+
+}  // namespace
+
+bool flux2_npu_init(const std::string&, const std::string&) {
+    std::call_once(g_once, lazy_init);
+    return g_init_ok;
+}
+
+bool flux2_npu_active() {
+    std::call_once(g_once, lazy_init);
+    return g_init_ok;
+}
+
+void flux2_npu_register_weight(const std::string& name, const float* w, int N, int K) {
+    if (!flux2_npu_active()) return;
+    if (N % 1024 != 0 || K % 128 != 0) return;  // kernel constraints -> CPU fallback
+    const int kc = K / 128;
+    if (kc > 24 && kc % 4 != 0) return;
+    std::vector<bf16> wb(static_cast<size_t>(N) * K);
+#pragma omp parallel for schedule(static)
+    for (size_t i = 0; i < wb.size(); ++i) wb[i] = f2bf(w[i]);
+    WEnt ent;
+    ent.N = N;
+    ent.K = K;
+    ent.packed.resize(bfp16_gemm::w_bytes(N, K));
+    pack_w(ent.packed.data(), wb.data(), N, K);
+    std::lock_guard<std::mutex> lk(g_eng->mu);
+    g_eng->by_ptr.emplace(w, std::move(ent));
+    (void)name;
+}
+
+bool flux2_npu_gemm(const float* A, int M, const float* W, int N, int K, float* out) {
+    if (!g_init_ok) return false;
+    WEnt* ent = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_eng->mu);
+        auto it = g_eng->by_ptr.find(W);
+        if (it == g_eng->by_ptr.end()) return false;
+        ent = &it->second;
+    }
+    if (M < 256) return false;  // tiny GEMMs stay on CPU
+    const int m_pad = (M + 255) / 256 * 256;
+    const int kc = K / 128;
+    const bool stream = kc > 24;
+    // row chunking: stream mode needs kc*R <= 256
+    int R_max = m_pad / 256;
+    if (stream) R_max = std::min(R_max, 256 / kc);
+    // N chunking: y-stride constraint N <= 8192 per call
+    std::vector<std::pair<int, int>> nchunks;
+    for (int n0 = 0; n0 < N;) {
+        int n = std::min(8192, N - n0);
+        if (N - n < 1024) n = N - n0;  // avoid sub-1024 tail
+        nchunks.emplace_back(n0, n);
+        n0 += n;
+    }
+    // pack A once (bf16 grid)
+    std::vector<bf16> ab(static_cast<size_t>(m_pad) * K);
+#pragma omp parallel for schedule(static)
+    for (size_t i = 0; i < static_cast<size_t>(M) * K; ++i) ab[i] = f2bf(A[i]);
+    for (int r = M; r < m_pad; ++r)
+        std::memset(&ab[static_cast<size_t>(r) * K], 0, K * 2);
+
+    const size_t w_nb_bytes = static_cast<size_t>(8) * kc * 2 * (bfp16_gemm::W_HALF_WORDS * 4);
+    for (int r0 = 0; r0 < m_pad; r0 += R_max * 256) {
+        const int rows = std::min(R_max * 256, m_pad - r0);
+        const int R = rows / 256;
+        // x buffer for this row chunk (packed layout)
+        std::vector<uint8_t> xb(bfp16_gemm::x_bytes(rows, K));
+        pack_x(xb.data(), ab.data() + static_cast<size_t>(r0) * K, std::min(rows, M - r0), rows, K);
+        for (auto [n0, n] : nchunks) {
+            GemmApp* ga = g_eng->get_app(R, K, n, stream);
+            auto bx = ga->app.create_bo_buffer<uint8_t>(xb.size());
+            auto bw = ga->app.create_bo_buffer<uint8_t>(w_nb_bytes * (n / 1024));
+            auto by = ga->app.create_bo_buffer<bf16>(static_cast<size_t>(rows) * n);
+            std::memcpy(bx.data(), xb.data(), xb.size());
+            // packed layout is contiguous per nb block: slice [n0/1024, (n0+n)/1024)
+            std::memcpy(bw.data(), ent->packed.data() + w_nb_bytes * (n0 / 1024), bw.size());
+            std::fill(by.data(), by.data() + by.size(), bf16{0});
+            bx.sync_to_device();
+            bw.sync_to_device();
+            by.sync_to_device();
+            auto run = ga->app.create_run(by, bx, bw);
+            run.start();
+            if (run.wait(std::chrono::milliseconds(30000)) != ERT_CMD_STATE_COMPLETED) {
+                std::fprintf(stderr, "flux2_npu: gemm run failed (M=%d N=%d K=%d)\n", M, N, K);
+                return false;
+            }
+            by.sync_from_device();
+            const int rreal = std::min(rows, M - r0);
+#pragma omp parallel for schedule(static)
+            for (int r = 0; r < rreal; ++r)
+                for (int c = 0; c < n; ++c)
+                    out[static_cast<size_t>(r0 + r) * N + n0 + c] = bf2f(by[static_cast<size_t>(r) * n + c]);
+        }
+    }
+    return true;
+}
+
+bool flux2_npu_attention(float* out, const float* q, const float* k, const float* v, int S) {
+    if (!g_init_ok || S != 1536) return false;
+    const int dim = kHeads * kDH;
+    using APP = decltype(std::declval<npu_app_manager&>().create_app());
+    using BOB = decltype(std::declval<APP&>().create_bo_buffer<bf16>(std::size_t{}));
+    static std::optional<APP> app;
+    static std::optional<BOB> qbuf, kbuf, vbuf, obuf;
+    static std::once_flag once;
+    std::call_once(once, [&] {
+        app.emplace(g_eng->am->create_app());
+        AttentionConfig config = {
+            (uint32_t)kDH, (uint32_t)kHeads, 32, 256, 32, 16, 8, 4,
+            2, 1, 0, 1, 2, 3,
+            (uint32_t)dim, (uint32_t)dim, (uint32_t)dim, (uint32_t)dim,
+            false, (uint32_t)S, (uint32_t)S, (uint32_t)S,
+        };
+        BatchMetadata batch = {{S}, {S}, {S}, {0}, {0}, {0}, {0}};
+        setup_SHM_configuration<bf16, bf16>(*app->seq(), config, batch, 1.0f / std::sqrt((float)kDH));
+        constexpr int kPadRows = 4096;
+        qbuf.emplace(app->create_bo_buffer<bf16>((size_t)S * dim));
+        kbuf.emplace(app->create_bo_buffer<bf16>((size_t)kPadRows * dim));
+        vbuf.emplace(app->create_bo_buffer<bf16>((size_t)kPadRows * dim));
+        obuf.emplace(app->create_bo_buffer<bf16>((size_t)S * dim));
+    });
+    const int pad_rows = 4096;
+#pragma omp parallel for schedule(static)
+    for (size_t i = 0; i < (size_t)S * dim; ++i) {
+        qbuf->data()[i] = f2bf(q[i]);
+        kbuf->data()[i] = f2bf(k[i]);
+        vbuf->data()[i] = f2bf(v[i]);
+    }
+    std::memset(kbuf->data() + (size_t)S * dim, 0, (size_t)(pad_rows - S) * dim * 2);
+    std::memset(vbuf->data() + (size_t)S * dim, 0, (size_t)(pad_rows - S) * dim * 2);
+    qbuf->sync_to_device();
+    kbuf->sync_to_device();
+    vbuf->sync_to_device();
+    (*app)(*qbuf, *kbuf, *vbuf, *obuf);
+    obuf->sync_from_device();
+#pragma omp parallel for schedule(static)
+    for (size_t i = 0; i < (size_t)S * dim; ++i) out[i] = bf2f(obuf->data()[i]);
+    return true;
+}
+
+}  // namespace flm::flux2
