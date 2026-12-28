@@ -405,6 +405,11 @@ void DitModel::step(const std::uint16_t* latents, const std::uint16_t* prompt_em
         std::memcpy(v.data() + static_cast<std::size_t>(D::kTxtLen) * D::kDim, vi.data(), vi.size() * sizeof(float));
         rope_apply(q.data(), D::kSeqLen, cos_t.data(), sin_t.data());
         rope_apply(k.data(), D::kSeqLen, cos_t.data(), sin_t.data());
+        if (blk == 0) {  // oracle for the NPU VisionAttention kernel (WP3.1)
+            dump_dbg(debug_dir, "05a_q_b0", q);
+            dump_dbg(debug_dir, "05b_k_b0", k);
+            dump_dbg(debug_dir, "05c_v_b0", v);
+        }
         // attention + split outputs
         std::vector<float> attn_out(D::kSeqLen * D::kDim);
         joint_attention(attn_out.data(), q.data(), k.data(), v.data(), D::kSeqLen);
