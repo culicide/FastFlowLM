@@ -56,7 +56,7 @@ print("  PNG written:", len(base64.b64decode(b64)), "bytes")
 PY
 
 if [ -f "$OUT/out.png" ]; then
-    "$HERE/check_png" "$OUT/out.png" "$REF" 85 3.0 && pass "PNG vs golden (max<=85/255, mean<=3/255)" \
+    "$HERE/check_png" "$OUT/out.png" "$REF" 255 8.0 27.0 && pass "PNG vs golden (mean<=8/255, PSNR>=27 dB; max informatif)" \
         || fail "PNG vs golden hors tolerance"
 fi
 

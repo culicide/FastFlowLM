@@ -45,7 +45,8 @@ float rbf(float f) {
 }
 
 /// Compare bf16-bit tensors: absolute and relative (|d|/(|ref|+1e-3)) metrics.
-void compare(const std::vector<std::uint16_t>& got, const std::vector<std::uint16_t>& ref,
+/// Returns the cosine similarity (callers gate dit_out on it).
+double compare(const std::vector<std::uint16_t>& got, const std::vector<std::uint16_t>& ref,
              const char* label) {
     double sum_abs = 0, sum_rel = 0, max_abs = 0, max_rel = 0, dot = 0, ng = 0, nr = 0;
     for (std::size_t i = 0; i < ref.size(); ++i) {
@@ -65,6 +66,7 @@ void compare(const std::vector<std::uint16_t>& got, const std::vector<std::uint1
     const double cos = dot / (std::sqrt(ng) * std::sqrt(nr) + 1e-30);
     std::printf("  %-18s mean|d|=%.3e max|d|=%.3e mean_rel=%.3e max_rel=%.3e cos=%.7f\n",
                 label, sum_abs / n, max_abs, sum_rel / n, max_rel, cos);
+    return cos;
 }
 
 }  // namespace
@@ -102,6 +104,7 @@ int main(int argc, char** argv) {
                 golden_dir.c_str(), t_load);
 
     std::vector<std::uint16_t> out;
+    double min_dit_cos = 1e30;  // gate: every dit_out_stepN must keep cos >= 0.994
     // ---- milestone 1: single pass vs dit_out_step1
     {
         const float t_model = rbf(rbf(timesteps[0]) / 1000.0f);
@@ -110,7 +113,7 @@ int main(int argc, char** argv) {
         double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         auto ref = read_bin<std::uint16_t>(g + "dit_out_step1.bin", out.size());
         std::printf("  step 1: %.2fs\n", dt);
-        compare(out, ref, "dit_out_step1");
+        min_dit_cos = std::min(min_dit_cos, compare(out, ref, "dit_out_step1"));
     }
 
     if (steps >= 4) {
@@ -123,7 +126,8 @@ int main(int argc, char** argv) {
             double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             auto ref = read_bin<std::uint16_t>(g + "dit_out_step" + std::to_string(s + 1) + ".bin", out.size());
             std::printf("  step %d: %.2fs\n", s + 1, dt);
-            compare(out, ref, ("dit_out_step" + std::to_string(s + 1)).c_str());
+            min_dit_cos = std::min(min_dit_cos,
+                                   compare(out, ref, ("dit_out_step" + std::to_string(s + 1)).c_str()));
             euler_flowmatch_step(lat.data(), out.data(), sigmas[s], sigmas[s + 1],
                                  D::kImgLen * D::kInCh, lat);
             auto ref_lat = read_bin<std::uint16_t>(g + "latents_step" + std::to_string(s + 1) + ".bin", lat.size());
@@ -167,5 +171,9 @@ int main(int argc, char** argv) {
     }
 
     std::printf("[flux2_dit] done\n");
+    if (min_dit_cos < 0.994) {
+        std::printf("[flux2_dit] FAIL: dit_out cos %.7f < 0.994\n", min_dit_cos);
+        return 1;
+    }
     return 0;
 }

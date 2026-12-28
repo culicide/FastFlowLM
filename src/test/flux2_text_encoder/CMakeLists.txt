@@ -23,9 +23,9 @@ target_link_libraries(test_flux2_text_encoder PRIVATE Threads::Threads)
 
 option(FLM_DIT_NATIVE "Build with -march=native (Zen 5: enables AVX-512)" ON)
 if(FLM_DIT_NATIVE)
-    target_compile_options(test_flux2_text_encoder PRIVATE -O3 -march=native)
+    target_compile_options(test_flux2_text_encoder PRIVATE -O3 -march=native -ffp-contract=off)
 else()
-    target_compile_options(test_flux2_text_encoder PRIVATE -O3)
+    target_compile_options(test_flux2_text_encoder PRIVATE -O3 -ffp-contract=off)
 endif()
 
 # NPU backend: -DFLUX2_NPU=ON -DFLUX2_XRT_ROOT=<xrt-root> -DFLUX2_KIT=<FLM_Xclbin>

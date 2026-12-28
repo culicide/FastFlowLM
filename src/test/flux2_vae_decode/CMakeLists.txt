@@ -23,9 +23,9 @@ target_link_libraries(test_flux2_vae_decode PRIVATE Threads::Threads)
 
 option(FLM_VAE_NATIVE "Build the VAE test with -march=native (Zen 5: enables AVX-512 + bf16)" ON)
 if(FLM_VAE_NATIVE)
-    target_compile_options(test_flux2_vae_decode PRIVATE -O3 -march=native)
+    target_compile_options(test_flux2_vae_decode PRIVATE -O3 -march=native -ffp-contract=off)
 else()
-    target_compile_options(test_flux2_vae_decode PRIVATE -O3)
+    target_compile_options(test_flux2_vae_decode PRIVATE -O3 -ffp-contract=off)
 endif()
 
 enable_testing()

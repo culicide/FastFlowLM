@@ -53,9 +53,9 @@ endif()
 
 option(FLM_HTTP_NATIVE "Build with -march=native (Zen 5: enables AVX-512)" ON)
 if(FLM_HTTP_NATIVE)
-    target_compile_options(test_flux2_http_server PRIVATE -O3 -march=native)
+    target_compile_options(test_flux2_http_server PRIVATE -O3 -march=native -ffp-contract=off)
 else()
-    target_compile_options(test_flux2_http_server PRIVATE -O3)
+    target_compile_options(test_flux2_http_server PRIVATE -O3 -ffp-contract=off)
 endif()
 
 configure_file(run_test.sh run_test.sh COPYONLY)
