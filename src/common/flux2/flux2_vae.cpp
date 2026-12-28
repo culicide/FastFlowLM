@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -27,6 +28,11 @@ namespace {
 
 static const bool g_conv_selfcheck = getenv("FLM_CONV_SELFCHECK") != nullptr;
 static const bool g_conv_timing = getenv("FLM_CONV_TIMING") != nullptr;
+static const bool g_conv_bf16 = getenv("FLM_VAE_FP32") == nullptr;  // dpbf16 default (WP5.1b)
+static inline float bf16_round(float f) {  // RNE to bf16 grid, fp32 storage
+    const uint32_t u = std::bit_cast<uint32_t>(f);
+    return std::bit_cast<float>((u + 0x7FFFu + ((u >> 16) & 1u)) & 0xFFFF0000u);
+}
 static std::atomic<double> g_conv_seconds{0.0};
 static std::atomic<double> g_gn_seconds{0.0};
 static std::atomic<double> g_silu_seconds{0.0};
@@ -199,12 +205,131 @@ void pack_wt(const float* W, int N, int K, std::vector<float>& Bp, int& NB) {
     }
 }
 
+#if defined(__AVX512BF16__)
+static inline uint16_t f32_to_bf16(float f) {  // RNE to bf16, stored as bits
+    const uint32_t u = std::bit_cast<uint32_t>(f);
+    return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+}
+
+/// Conv2d stride 1 on the bf16 grid (WP5.1b): VDPBF16PS does 2 bf16 MACs per
+/// instruction into fp32 accumulators (~2x the fp32 FMA rate on Zen 5).
+/// k=3 taps pair as (kw0,kw1) + (kw2, dummy): the dummy lane carries the next
+/// column's value against a zero weight, so every pair is one contiguous
+/// 32-bit broadcast. Weights and activations are RNE-rounded to bf16; the
+/// accumulator and bias stay fp32 (standalone gate: PSNR 73 dB on 512x512).
+void conv2d_bf16(float* y, const float* x, const float* w, const float* bias,
+                 int Ci, int Co, int H, int W, int k, int pad) {
+    const int K = Ci * k * k;
+    const int PQ = (k + 1) / 2;              // pairs per (ci,kh)
+    const int PP = Ci * k * PQ;              // total pairs
+    const int NB = (Co + 15) / 16;
+    std::vector<uint32_t> Bp(static_cast<size_t>(PP) * NB * 16, 0u);
+    for (int n = 0; n < Co; ++n) {
+        const int nb = n / 16, j = n % 16;
+        const float* src = w + static_cast<size_t>(n) * K;
+        for (int ci = 0; ci < Ci; ++ci)
+            for (int kh = 0; kh < k; ++kh)
+                for (int q = 0; q < PQ; ++q) {
+                    const int t0 = q * 2, t1 = t0 + 1;
+                    const int base = ((ci * k + kh) * k);
+                    const uint32_t lo = f32_to_bf16(src[base + t0]);
+                    const uint32_t hi = (t1 < k) ? f32_to_bf16(src[base + t1]) : 0u;
+                    Bp[(static_cast<size_t>((ci * k + kh) * PQ + q)) * NB * 16 + nb * 16 + j] =
+                        lo | (hi << 16);
+                }
+    }
+    std::vector<float> bpad(static_cast<size_t>(NB) * 16, 0.f);
+    if (bias) std::memcpy(bpad.data(), bias, Co * sizeof(float));
+
+    const int Hp = H + 2 * pad, Wp = W + 2 * pad + 16;
+    static std::vector<uint16_t> xp;  // bf16 padded input (serialized by engine mutex)
+    xp.assign(static_cast<size_t>(Ci) * Hp * Wp, uint16_t(0));
+    for (int ci = 0; ci < Ci; ++ci) {
+        uint16_t* plane = xp.data() + static_cast<size_t>(ci) * Hp * Wp;
+        const float* src = x + static_cast<size_t>(ci) * H * W;
+        for (int h = 0; h < H; ++h) {
+            uint16_t* d = plane + static_cast<size_t>(h + pad) * Wp + pad;
+            const float* srow = src + static_cast<size_t>(h) * W;
+            for (int ww = 0; ww < W; ++ww) d[ww] = f32_to_bf16(srow[ww]);
+        }
+    }
+
+    parallel_for(H, [&](int h) {
+        alignas(64) float tcol[16];
+        for (int w0 = 0; w0 < W; w0 += 16) {
+            const int mw = std::min(16, W - w0);
+            if (mw == 16) {
+                for (int nb = 0; nb < NB; ++nb) {
+                    __m512 acc[16];
+                    const __m512 bv = _mm512_loadu_ps(bpad.data() + nb * 16);
+                    for (int j = 0; j < 16; ++j) acc[j] = bv;
+                    for (int ci = 0; ci < Ci; ++ci) {
+                        const uint16_t* plane = xp.data() + static_cast<size_t>(ci) * Hp * Wp;
+                        for (int kh = 0; kh < k; ++kh) {
+                            const uint16_t* row = plane + static_cast<size_t>(h + kh) * Wp + w0;
+                            const uint32_t* brow = Bp.data() + static_cast<size_t>(ci * k + kh) * PQ * NB * 16 + nb * 16;
+                            for (int q = 0; q < PQ; ++q, brow += NB * 16) {
+                                const __m512i b = _mm512_loadu_si512(brow);
+                                const uint16_t* a = row + 2 * q;
+                                for (int j = 0; j < 16; ++j) {
+                                    uint32_t av;
+                                    std::memcpy(&av, a + j, 4);  // pair (tap 2q, tap 2q+1)
+                                    acc[j] = _mm512_dpbf16_ps(acc[j],
+                                        (__m512bh)_mm512_set1_epi32(static_cast<int>(av)),
+                                        (__m512bh)b);
+                                }
+                            }
+                        }
+                    }
+                    for (int l = 0, lmax = std::min(16, Co - nb * 16); l < lmax; ++l) {
+                        for (int j = 0; j < 16; ++j) tcol[j] = acc[j][l];
+                        _mm512_storeu_ps(y + static_cast<size_t>(nb * 16 + l) * H * W
+                                             + static_cast<size_t>(h) * W + w0,
+                                         _mm512_load_ps(tcol));
+                    }
+                }
+            } else {  // trailing partial tile: scalar on the bf16 grid
+                for (int j = 0; j < mw; ++j) {
+                    const int ww = w0 + j;
+                    for (int n = 0; n < Co; ++n) {
+                        const int nb = n / 16, jj = n % 16;
+                        float s = bpad[n];
+                        int kk = 0;
+                        for (int ci = 0; ci < Ci; ++ci) {
+                            const uint16_t* plane = xp.data() + static_cast<size_t>(ci) * Hp * Wp;
+                            for (int kh = 0; kh < k; ++kh)
+                                for (int kw = 0; kw < k; ++kw, ++kk)
+                                    s += std::bit_cast<float>(static_cast<uint32_t>(
+                                             plane[static_cast<size_t>(h + kh) * Wp + ww + kw]) << 16)
+                                         * bf16_round(w[static_cast<size_t>(n) * K + kk]);
+                        }
+                        y[static_cast<size_t>(n) * H * W + static_cast<size_t>(h) * W + ww] = s;
+                    }
+                }
+            }
+        }
+    });
+}
+#endif
+
 /// Conv2d stride 1 — implicit GEMM, no im2col (WP5.1). Micro-kernel: 16 output
 /// pixels (contiguous w) x 16 channels, 16 zmm accumulators, explicit
 /// _mm512_fmadd_ps (immune to -ffp-contract). Input is zero-padded once per
 /// conv; the k-loop reads shifted padded rows directly (L1-resident tile).
 void conv2d(float* y, const float* x, const float* w, const float* bias,
             int Ci, int Co, int H, int W, int k, int pad) {
+#if defined(__AVX512BF16__)
+    if (g_conv_bf16) {
+        const auto tc0 = std::chrono::steady_clock::now();
+        conv2d_bf16(y, x, w, bias, Ci, Co, H, W, k, pad);
+        if (g_conv_timing) {
+            g_conv_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - tc0).count();
+            std::printf("[convtime] bf16 Ci=%d Co=%d %dx%d k=%d p=%d cum=%.3fs\n", Ci, Co, H, W, k, pad,
+                        g_conv_seconds.load());
+        }
+        return;
+    }
+#endif
     const auto tc0 = std::chrono::steady_clock::now();
     const int K = Ci * k * k;
     std::vector<float> Bp;
