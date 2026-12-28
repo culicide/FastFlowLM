@@ -167,9 +167,13 @@ Préfixe 27 couches Qwen3 sur le moteur GEMM NPU du DiT (pas qwen3_rerank : pas
 de decode ni de KV), tokenizer C++ bit-exact, cos prompt_embeds 0,999502,
 prefill 2,8–5 s, prompt libre validé en HTTP.
 
-**Phase 5 — Optimisation & polish (en continu)**
-VAE par tuiles pour 1024×1024+ ; `--size` multiples de 16 ; benchmark vs
-baseline diffusers ; `flm image` CLI ; docs.
+**Phase 5 — Optimisation & polish (en cours)** — voir `flux2-klein-phase5-perf.md`.
+WP5.1 **CLOSES** : VAE 6,3 → 1,97 s (conv implicit-GEMM fp32 puis noyau
+dpbf16, gate standalone 73 dB). WP5.2 **CLOSES** : chargement à froid
+19,3 s → ~1 s (cache disque packé `packv1.bin` mmap + fp32 2-D libéré,
+RSS 24 → 10,6 GB). Reste : WP5.3 texte 2,8 → 1,5 s ; WP5.4 stretch DiT ;
+WP5.5 polish (VAE par tuiles 1024×1024+, `--size` multiples de 16,
+benchmark diffusers, `flm image` CLI, docs).
 
 ## 3. Risques identifiés
 
