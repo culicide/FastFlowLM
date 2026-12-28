@@ -75,6 +75,14 @@ std::vector<std::uint8_t> Flux2Engine::generate(std::uint64_t seed) {
                 raw[static_cast<std::size_t>(c) * D::kImgLen + t];
 
     // 2. Four Euler steps (distilled Klein: no CFG, no guidance).
+    const char* dbg = std::getenv("FLM_FLUX2_DEBUG_DIR");
+    auto dump = [&](const char* name, const auto* data, std::size_t n, std::size_t esz) {
+        if (dbg == nullptr) return;
+        const std::string p = std::string(dbg) + "/" + name;
+        std::ofstream out(p, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(n * esz));
+    };
+    dump("latents_init_packed.bin", lat.data(), kN, 2);
     std::vector<std::uint16_t> v;
     for (int s = 0; s < 4; ++s) {
         const float t_model = rbf(rbf(timesteps_[s]) / 1000.0f);
@@ -82,6 +90,7 @@ std::vector<std::uint8_t> Flux2Engine::generate(std::uint64_t seed) {
                   t_model, v);
         euler_flowmatch_step(lat.data(), v.data(), sigmas_[s], sigmas_[s + 1],
                              static_cast<int>(kN), lat);
+        dump(("latents_step" + std::to_string(s + 1) + ".bin").c_str(), lat.data(), kN, 2);
     }
 
     // 3. BN denorm (bf16-grid roundings as in the pipeline) + unpatchify to fp32.
@@ -89,13 +98,14 @@ std::vector<std::uint8_t> Flux2Engine::generate(std::uint64_t seed) {
     constexpr std::size_t kN2 = kN;
     std::vector<float> unpacked(kN2);
     for (int t = 0; t < D::kImgLen; ++t) {
-        const int h = static_cast<int>(img_ids_[static_cast<std::size_t>(t) * 4 + 2]);
-        const int w = static_cast<int>(img_ids_[static_cast<std::size_t>(t) * 4 + 3]);
+        // img_ids[t] = (0, h, w, 0) for latent tokens (axis 0 unused, axis 3 = text pos)
+        const int h = static_cast<int>(img_ids_[static_cast<std::size_t>(t) * 4 + 1]);
+        const int w = static_cast<int>(img_ids_[static_cast<std::size_t>(t) * 4 + 2]);
         float* dst = unpacked.data() + (static_cast<std::size_t>(h) * 32 + w) * D::kInCh;
         for (int c = 0; c < D::kInCh; ++c) {
-            const std::uint16_t bits = lat[static_cast<std::size_t>(t) * D::kInCh + c];
+            const std::uint32_t u = static_cast<std::uint32_t>(
+                lat[static_cast<std::size_t>(t) * D::kInCh + c]) << 16;
             float f;
-            const std::uint32_t u = static_cast<std::uint32_t>(bits) << 16;
             std::memcpy(&f, &u, 4);
             dst[c] = f;
         }
@@ -103,8 +113,10 @@ std::vector<std::uint8_t> Flux2Engine::generate(std::uint64_t seed) {
     for (int c = 0; c < D::kInCh; ++c)
         for (int t = 0; t < D::kImgLen; ++t) {
             float* p = unpacked.data() + static_cast<std::size_t>(t) * D::kInCh + c;
+            // pipeline: z = z * std + mean in bf16 tensor ops (RNE each step)
             *p = rbf(rbf(*p * bn_std_[c]) + bn_mean_[c]);
         }
+    dump("latents_post_bn_cpp.bin", unpacked.data(), kN, 4);
     // unpatchify [128,32,32] -> [32,64,64]: out[c4][2i+a][2j+b] = z[(i*32+j)*128 + 4c4+2a+b]
     std::vector<float> z_vae(static_cast<std::size_t>(32) * 64 * 64);
     for (int c4 = 0; c4 < 32; ++c4)
