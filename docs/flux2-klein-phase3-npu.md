@@ -173,6 +173,24 @@ en bf16 ; le layout packed int8+exposant est un sujet WP3.3).
 
 **Livrables** : backend NPU branché, 2 graphes compilés, jalon 1-bloc vert.
 
+**Résultats (28/12) — jalon 1-bloc VERT (hybride)** : convertisseur `--dtype
+bfp16` livré (169 tenseurs, 7,75 Go ; gains de norm 1-D laissés bf16 exact) ;
+hook `FLM_FLUX2_NPU_ATTN` dans le DiT (bloc single 0 : attention sur
+l'xclbin NPU, GEMM encore CPU bfp16) ; padding shim en V=0 strict (`--padzero`).
+- **cos(bloc bfp16-CPU, bloc avec attention NPU) = 0,9999940 ≥ 0,999 → PASS** ;
+- cos(bloc NPU, baseline bf16) = 0,9999061 vs cos(bloc bfp16-CPU, bf16) =
+  0,9999108 : l'attention NPU n'ajoute presque rien au bruit de quantification ;
+- latence attention : 11 ms cold / 7 ms warm (appel complet 24 têtes) ;
+- step complet avec attention NPU : cos step1 = 0,9998209 (vs 0,9998432 CPU).
+
+**GEMM sur NPU** : le dépôt contient `FLM_Xclbin/bfp16_gemm`, GEMM bfp16
+ebs8 32 cœurs (`Y = act(X·Wᵀ+b)`, K%128=0, N%1024=0, SwiGLU fusionné `GLU=1`,
+17–20 TFLOPS mesurés HX370) — exactement les sémantiques MMUL visées ; les
+formes du bloc single (K=3072/12288, N=27648/3072) rentrent dans les
+contraintes (rounds de 256 lignes, M=1536 → 6 rounds). Build xclbin npu2
+lancé ; intégration par `host/seq_gen.hpp` (`call_t`, pattern engines
+`gemma4e_npu`/`cohere_asr`) = prochaine itération du backend.
+
 ## 4. WP3.4 — Intégration et validation bout-en-bout
 
 1. `test_flux2_dit_step --backend npu` : 4 pas vs golden, critères identiques
