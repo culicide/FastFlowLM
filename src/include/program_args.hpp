@@ -35,6 +35,8 @@ struct program_args_t {
     std::string tts_ref_text; // tts: --ref-text, the clip's transcript (ICL clone; empty: x-vector only)
     bool tts_x_vector_only = false; // tts: --x-vector-only
     std::string tts_output = "speech.wav"; // tts: -o / --output, the WAV file to write
+    std::string image_prompt; // image: the prompt (the argument after the command)
+    std::string image_size = "512x512"; // image: --size "WxH"
     std::string decision = ""; // --decision <tag>: serve a decision model (POST /v1/systemone)
     bool auto_model = false; // --auto-model: enable experimental automatic model routing (serve)
     std::string auto_models; // --auto-models <tag,tag>: allowlist for --auto-model (serve)

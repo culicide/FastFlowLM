@@ -25,10 +25,15 @@
 #include "AutoModel/local_model_npu.hpp"
 #include "minja/chat-template.hpp"
 #include "whisper/whisper_family.hpp"
+#include "png_encode.hpp"
+#include "../common/flux2/flux2_engine.hpp"
 #ifndef FLM_NO_AUDIO
 #include "qwen3_tts/modeling_qwen3_tts.hpp"
 #endif
 #include <cstring>
+#include <iomanip>
+#include <span>
+#include <stdexcept>
 #include <iostream>
 #include <fstream>
 #include <iterator>
@@ -757,6 +762,57 @@ static int run_tts(model_list& models, ModelDownloader& downloader, const progra
 }
 #endif
 
+/// \brief `flm image "<prompt>"`: one flux2-klein:4b image into a PNG file.
+/// Assets come from FLM_FLUX2_ASSETS (same directory as the server uses); no
+/// catalog entry — the engine is loaded in-process like `flm tts` does.
+static int run_image(const program_args_t& args) {
+    const char* assets = std::getenv("FLM_FLUX2_ASSETS");
+    if (assets == nullptr || *assets == '\0') {
+        header_print("ERROR", "set FLM_FLUX2_ASSETS to the flux2 assets directory "
+                              "(see tools/flux2_weights/README.md)");
+        return 1;
+    }
+    if (args.image_prompt.empty()) {
+        header_print("ERROR", "usage: flm image \"<prompt>\" [--size WxH] [--seed N] [-o out.png]");
+        return 1;
+    }
+    int width = 0, height = 0;
+    {
+        const auto xpos = args.image_size.find('x');
+        try {
+            if (xpos == std::string::npos) throw std::invalid_argument("missing 'x'");
+            width = std::stoi(args.image_size.substr(0, xpos));
+            height = std::stoi(args.image_size.substr(xpos + 1));
+        } catch (const std::exception&) {
+            header_print("ERROR", "invalid --size '" << args.image_size << "' (expected \"WxH\")");
+            return 1;
+        }
+    }
+    std::string out_path = args.tts_output;
+    if (out_path == "speech.wav") out_path = "image.png";  // -o not given
+    try {
+        auto& engine = flm::flux2::Flux2Engine::instance();
+        const auto t0 = std::chrono::steady_clock::now();
+        engine.load(assets);
+        const auto rgb = engine.generate(args.tts_seed, args.image_prompt, width, height);
+        const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        const auto png = flm::png::encode_png_rgb(width, height, std::span<const std::uint8_t>(rgb));
+        std::ofstream out(out_path, std::ios::binary);
+        if (!out) {
+            header_print("ERROR", "could not write " << out_path);
+            return 1;
+        }
+        out.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
+        header_print("FLM", "Wrote " << out_path << ": " << width << "x" << height << ", "
+                       << std::fixed << std::setprecision(1) << secs << " s, seed "
+                       << args.tts_seed);
+    } catch (const std::exception& e) {
+        header_print("ERROR", e.what());
+        return 1;
+    }
+    return 0;
+}
+
 static int run_flm(int argc, char* argv[]) {
 #ifdef _WIN32
     SetConsoleOutputCP(CP_UTF8);
@@ -869,6 +925,11 @@ static int run_flm(int argc, char* argv[]) {
     // validate opens its own probe device; do not open a model device first.
     if (parsed_args.command == "validate") {
         return sanity_check_npu_stack(false, parsed_args.json_output) ? 0 : 1;
+    }
+
+    // image: flux2-klein:4b from FLM_FLUX2_ASSETS, in-process, no catalog entry.
+    if (parsed_args.command == "image") {
+        return run_image(parsed_args);
     }
 
     // Two things decide what this binary can run, and they are independent.
