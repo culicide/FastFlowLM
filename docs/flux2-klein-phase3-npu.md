@@ -185,11 +185,19 @@ l'xclbin NPU, GEMM encore CPU bfp16) ; padding shim en V=0 strict (`--padzero`).
 
 **GEMM sur NPU** : le dépôt contient `FLM_Xclbin/bfp16_gemm`, GEMM bfp16
 ebs8 32 cœurs (`Y = act(X·Wᵀ+b)`, K%128=0, N%1024=0, SwiGLU fusionné `GLU=1`,
-17–20 TFLOPS mesurés HX370) — exactement les sémantiques MMUL visées ; les
-formes du bloc single (K=3072/12288, N=27648/3072) rentrent dans les
-contraintes (rounds de 256 lignes, M=1536 → 6 rounds). Build xclbin npu2
-lancé ; intégration par `host/seq_gen.hpp` (`call_t`, pattern engines
-`gemma4e_npu`/`cohere_asr`) = prochaine itération du backend.
+17–20 TFLOPS mesurés HX370) — exactement les sémantiques MMUL visées.
+Build npu2 réussi (`build/xclbins/gemm.xclbin`, 212 Ko) et **validé bit-exact
+sur l'accel0 sur les trois classes de formes du bloc single** (test
+`host/host.cpp` auto-vérifié, operands aléatoires vs fp32 des operands packés) :
+- out_proj 1536×3072×3072 : PASSED, **1,53 ms → 18,9 TFLOPS** ;
+- qkv_mlp N=27648 : découpage N≤8192/call (stride y), 1536×3072×8192 PASSED ;
+- to_out K=12288 : découpage M≤512/call + stream, 512×12288×3072 PASSED.
+
+Budget bloc single estimé sur NPU : qkv_mlp ≈ 14 ms + out 1,5 ms + to_out ≈ 6 ms
++ attention 7 ms ≈ **28 ms/bloc** (vs ≈ 150 ms CPU) → step DiT ≈ 0,8 s,
+4 steps ≈ 3,2 s. Intégration par `host/seq_gen.hpp` (`call_t`, pattern engines
+`gemma4e_npu`/`cohere_asr`, pack poids `host/pack_bfp16.hpp`) = prochaine
+itération du backend.
 
 ## 4. WP3.4 — Intégration et validation bout-en-bout
 
