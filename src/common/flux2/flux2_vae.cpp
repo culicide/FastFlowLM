@@ -10,6 +10,7 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <fstream>
@@ -600,7 +601,7 @@ void VaeDecoder::to_image_01(std::vector<float>& rgb_pm1) {
     for (float& v : rgb_pm1) v = std::clamp(v * 0.5f + 0.5f, 0.f, 1.f);
 }
 
-void VaeDecoder::decode(const float* z, int lat_h, int lat_w, std::vector<float>& out) {
+void VaeDecoder::decode_impl(const float* z, int lat_h, int lat_w, std::vector<float>& out) {
     // Static ping-pong buffers: decode is serialized (engine mutex); reusing
     // them avoids ~0.7 GB of page faults per call. Physical size >= logical.
     static std::vector<float> x, y, buf, up, y2, out_r;
@@ -657,6 +658,85 @@ void VaeDecoder::decode(const float* z, int lat_h, int lat_w, std::vector<float>
     if (g_conv_timing)
         std::printf("[stages] conv=%.2fs gn=%.2fs silu=%.2fs attn=%.2fs\n", g_conv_seconds.load(),
                     g_gn_seconds.load(), g_silu_seconds.load(), g_misc_seconds.load());
+}
+
+namespace {
+/// Tile starts covering [0, n) with the full halo whenever possible.
+std::vector<int> tile_starts(int n, int tile, int stride) {
+    std::vector<int> s;
+    for (int p = 0; p < n; p += stride) {
+        const int q = std::min(p, n - tile);
+        if (s.empty() || s.back() != q) s.push_back(q);
+        if (q + tile >= n) break;
+    }
+    return s;
+}
+
+/// Linear window over a tile of length `len` (<= tile at the far edge): 1 in the
+/// interior, ramping over `halo` at the edges that touch another tile.
+float tile_window(int r, int len, int halo_lo, int halo_hi) {
+    const float up = (halo_lo <= 0) ? 1.f : std::min(1.f, static_cast<float>(r + 1) / halo_lo);
+    const float dn = (halo_hi <= 0) ? 1.f : std::min(1.f, static_cast<float>(len - r) / halo_hi);
+    return std::min(up, dn);
+}
+}  // namespace
+
+void VaeDecoder::decode(const float* z, int lat_h, int lat_w, std::vector<float>& out) {
+    static const int tile = [] {
+        const char* e = std::getenv("FLM_VAE_TILE");
+        return e ? std::atoi(e) : 0;
+    }();
+    static const int halo = [] {
+        const char* e = std::getenv("FLM_VAE_TILE_HALO");
+        return e ? std::atoi(e) : 8;
+    }();
+    if (tile <= 0 || 2 * halo >= tile || (lat_h <= tile && lat_w <= tile)) {
+        decode_impl(z, lat_h, lat_w, out);  // untiled (default path)
+        return;
+    }
+    const int stride = tile - 2 * halo;
+    const int oh = lat_h * 8, ow = lat_w * 8;
+    out.assign(static_cast<size_t>(3) * oh * ow, 0.f);
+    std::vector<float> wsum(static_cast<size_t>(oh) * ow, 0.f);
+    std::vector<float> ztile, tout;
+    const auto ys = tile_starts(lat_h, tile, stride);
+    const auto xs = tile_starts(lat_w, tile, stride);
+    for (const int y0 : ys)
+        for (const int x0 : xs) {
+            const int th = std::min(tile, lat_h - y0), tw = std::min(tile, lat_w - x0);
+            ztile.resize(static_cast<size_t>(32) * th * tw);
+            for (int c = 0; c < 32; ++c)
+                for (int r = 0; r < th; ++r)
+                    std::memcpy(&ztile[(static_cast<size_t>(c) * th + r) * tw],
+                                z + (static_cast<size_t>(c) * lat_h + y0 + r) * lat_w + x0,
+                                static_cast<size_t>(tw) * sizeof(float));
+            decode_impl(ztile.data(), th, tw, tout);  // [3, 8*th, 8*tw]
+            // linear window per axis (full halo only where a neighbour exists)
+            std::vector<float> wy(static_cast<size_t>(th) * 8), wx(static_cast<size_t>(tw) * 8);
+            for (size_t r = 0; r < wy.size(); ++r)
+                wy[r] = tile_window(static_cast<int>(r), th * 8,
+                                    y0 > 0 ? halo * 8 : 0, y0 + tile < lat_h ? halo * 8 : 0);
+            for (size_t c = 0; c < wx.size(); ++c)
+                wx[c] = tile_window(static_cast<int>(c), tw * 8,
+                                    x0 > 0 ? halo * 8 : 0, x0 + tile < lat_w ? halo * 8 : 0);
+            const int oy0 = y0 * 8, ox0 = x0 * 8;
+            for (int c = 0; c < 3; ++c)
+                for (int r = 0; r < th * 8; ++r) {
+                    const float* src = tout.data() + (static_cast<size_t>(c) * th * 8 + r) * tw * 8;
+                    float* dst = out.data() + (static_cast<size_t>(c) * oh + oy0 + r) * ow + ox0;
+                    const float wr = wy[static_cast<size_t>(r)];
+                    for (int q = 0; q < tw * 8; ++q) dst[q] += src[q] * wr * wx[static_cast<size_t>(q)];
+                }
+            for (int r = 0; r < th * 8; ++r) {
+                float* wdst = wsum.data() + static_cast<size_t>(oy0 + r) * ow + ox0;
+                const float wr = wy[static_cast<size_t>(r)];
+                for (int q = 0; q < tw * 8; ++q) wdst[q] += wr * wx[static_cast<size_t>(q)];
+            }
+        }
+    for (size_t i = 0; i < wsum.size(); ++i) {
+        const float inv = wsum[i] > 0.f ? 1.f / wsum[i] : 0.f;
+        for (int c = 0; c < 3; ++c) out[static_cast<size_t>(c) * oh * ow + i] *= inv;
+    }
 }
 
 }  // namespace flm::flux2

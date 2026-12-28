@@ -57,11 +57,17 @@ class VaeDecoder {
 public:
     void load(const std::string& weight_dir);
     /// z: [32, lat_h, lat_w] fp32 row-major. out: [3, 8*lat_h, 8*lat_w] fp32 in [-1,1].
+    /// With FLM_VAE_TILE=<latent px> the decode runs on overlapping spatial tiles
+    /// (halo FLM_VAE_TILE_HALO, default 8) blended with a linear window: lower
+    /// peak RAM at large sizes, slightly different pixels (per-tile GN/attention).
     void decode(const float* z, int lat_h, int lat_w, std::vector<float>& out);
     /// out is mapped to [0,1] and clamped like Flux2ImageProcessor.postprocess.
     static void to_image_01(std::vector<float>& rgb_pm1);
 
 private:
+    /// Single-pass decode of the whole latent (the untiled pipeline).
+    void decode_impl(const float* z, int lat_h, int lat_w, std::vector<float>& out);
+
     WeightSet w_;
 };
 
