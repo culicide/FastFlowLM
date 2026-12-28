@@ -52,7 +52,7 @@ def main() -> None:
     ap.add_argument("--safetensors", required=True, help="path to a .safetensors file")
     ap.add_argument("--prefix", action="append", default=[],
                     help="keep tensors whose name starts with this prefix (repeatable; empty = all)")
-    ap.add_argument("--dtype", choices=["f32", "bf16"], default="f32")
+    ap.add_argument("--dtype", choices=["f32", "bf16", "bfp16"], default="f32")
     ap.add_argument("--out", required=True, help="output directory")
     args = ap.parse_args()
 
@@ -69,6 +69,24 @@ def main() -> None:
                 t = f.get_tensor(k).detach().cpu()
                 if args.dtype == "f32":
                     raw = t.to(torch.float32).contiguous().numpy()
+                    out.write(raw.tobytes())
+                    n = raw.size
+                elif args.dtype == "bfp16":
+                    # AIE2 MMUL block-float: blocks of 8 along the last dim,
+                    # shared exponent, 8-bit signed mantissa RNE. The dequantized
+                    # values are exact in bf16 (integer mantissa x power of two),
+                    # so they are stored as bf16 bits; the packed int8 layout is a
+                    # graph-builder concern (Phase 3 WP3.3).
+                    assert t.dtype in (torch.float32, torch.float16, torch.bfloat16), f"{k}: {t.dtype}"
+                    assert t.shape[-1] % 8 == 0, f"{k}: last dim must be a multiple of 8"
+                    x = t.to(torch.float32).numpy().reshape(-1, t.shape[-1], 8)
+                    mx = np.max(np.abs(x), axis=-1, keepdims=True)
+                    _, e = np.frexp(mx)
+                    with np.errstate(invalid="ignore"):
+                        q = np.rint(x * np.exp2(8.0 - e))
+                        q = np.clip(q, -255.0, 255.0) * np.exp2(e - 8.0)
+                    q = np.where(mx > 0, q, 0.0).astype(np.float32).reshape(t.shape)
+                    raw = bf16_from_f32(q)
                     out.write(raw.tobytes())
                     n = raw.size
                 else:

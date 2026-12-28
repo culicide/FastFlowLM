@@ -82,10 +82,55 @@ void f32_to_bf16(const float* src, std::uint16_t* dst, std::size_t n) {
     }
 }
 
+// ---- bfp16 simulation (AIE2 MMUL emulates bf16 as block-float) ------------
+// Blocks of 8 along K: shared exponent E = max floor(log2|x|) in the block,
+// 8-bit signed mantissa RNE, value = m * 2^(E-7). Enabled by DitModel::load
+// from FLM_FLUX2_BFP16=1; FLM_FLUX2_BFP16_KEEP_IO=1 keeps x_embedder /
+// context_embedder / proj_out (img_in / txt_in / final_layer) in bf16.
+static int g_bfp16 = 0;
+static int g_bfp16_keep_io = 0;
+
+static void bfp16_quant(float* x, std::size_t n) {
+    for (std::size_t b = 0; b + 8 <= n; b += 8) {
+        float mx = 0.0f;
+        for (int i = 0; i < 8; ++i) mx = std::max(mx, std::fabs(x[b + i]));
+        if (!(mx > 0.0f)) {
+            for (int i = 0; i < 8; ++i) x[b + i] = 0.0f;
+            continue;
+        }
+        int e = 0;
+        std::frexp(mx, &e);  // mx = m*2^e with m in [0.5,1) -> floor(log2 mx) = e-1
+        // MX-BF16 semantics: grid = multiples of 2^(E-7) with E = floor(log2 mx);
+        // mantissa m = x/2^(E-7) in [-255,255] (8 bits incl. the implicit MSB).
+        const float scale = std::exp2(static_cast<float>(e - 8));
+        const float inv = std::exp2(static_cast<float>(8 - e));
+        for (int i = 0; i < 8; ++i) {
+            float m = std::nearbyint(x[b + i] * inv);
+            m = std::max(-255.0f, std::min(255.0f, m));
+            x[b + i] = m * scale;
+        }
+    }
+}
+
+static bool bfp16_kept(const std::string& name) {
+    return g_bfp16_keep_io && (name == "x_embedder.weight" || name == "context_embedder.weight" ||
+                               name == "proj_out.weight");
+}
+
 /// Linear: out[M,N] = bf16grid(A[M,K] * W[N,K]^T). W row-major [N,K].
-void linear_f(std::vector<float>& out, int M, int N, int K, const float* A, const float* W) {
+/// Under FLM_FLUX2_BFP16=1, activations are quantized to the bfp16 grid at
+/// consumption (like the AIE2 MMUL); `exempt` marks the io layers kept in bf16
+/// when FLM_FLUX2_BFP16_KEEP_IO=1.
+void linear_f(std::vector<float>& out, int M, int N, int K, const float* A, const float* W,
+              bool exempt = false) {
     out.resize(static_cast<std::size_t>(M) * N);
-    gemm_at(out.data(), M, N, K, A, W);
+    if (g_bfp16 && !(exempt && g_bfp16_keep_io)) {
+        std::vector<float> aq(A, A + static_cast<std::size_t>(M) * K);
+        bfp16_quant(aq.data(), aq.size());
+        gemm_at(out.data(), M, N, K, aq.data(), W);
+    } else {
+        gemm_at(out.data(), M, N, K, A, W);
+    }
     rbf_inplace(out.data(), out.size());
 }
 
@@ -163,6 +208,10 @@ void joint_attention(float* out, const float* q, const float* k, const float* v,
             for (int d = 0; d < D::kHeadDim; ++d)
                 vt[static_cast<std::size_t>(d) * S + s] = v[static_cast<std::size_t>(s) * D::kDim + off + d];
         }
+        if (g_bfp16) {
+            bfp16_quant(qh.data(), qh.size());
+            bfp16_quant(kh.data(), kh.size());
+        }
         gemm_at(scores.data(), S, S, D::kHeadDim, qh.data(), kh.data());
         // torch CPU SDPA upcasts the whole attention to fp32 (no bf16 rounding
         // of scores or probs) and rounds only the final output — match that.
@@ -175,6 +224,10 @@ void joint_attention(float* out, const float* q, const float* k, const float* v,
             for (int j = 0; j < S; ++j) { row[j] = std::exp((row[j] - mx) * scale); sum += row[j]; }
             const float inv = static_cast<float>(1.0 / sum);
             for (int j = 0; j < S; ++j) row[j] = row[j] * inv;
+        }
+        if (g_bfp16) {
+            bfp16_quant(scores.data(), scores.size());
+            bfp16_quant(vt.data(), vt.size());
         }
         gemm_at(oh.data(), S, D::kHeadDim, S, scores.data(), vt.data());
         for (int s = 0; s < S; ++s)
@@ -242,6 +295,8 @@ void DitModel::load(const std::string& dir) {
     if (!mf) throw std::runtime_error("flux2_dit: no manifest.json in " + dir);
     nlohmann::json man;
     mf >> man;
+    if (const char* e = std::getenv("FLM_FLUX2_BFP16"); e && *e == '1') g_bfp16 = 1;
+    if (const char* e = std::getenv("FLM_FLUX2_BFP16_KEEP_IO"); e && *e == '1') g_bfp16_keep_io = 1;
     if (man["dtype"].get<std::string>() != "bf16")
         throw std::runtime_error("flux2_dit: manifest dtype must be bf16");
     std::ifstream wf(dir + "/weights.bin", std::ios::binary);
@@ -256,6 +311,7 @@ void DitModel::load(const std::string& dir) {
         auto& dst = w_[name];
         dst.resize(numel);
         for (std::int64_t i = 0; i < numel; ++i) dst[i] = bf16_bits_to_f32(raw[i]);
+        if (g_bfp16 && !bfp16_kept(name)) bfp16_quant(dst.data(), dst.size());
     }
     loaded_ = true;
 }
@@ -302,8 +358,8 @@ void DitModel::step(const std::uint16_t* latents, const std::uint16_t* prompt_em
     bf16_to_f32(latents, img_lat.data(), img_lat.size());
     bf16_to_f32(prompt_embeds, txt_pe.data(), txt_pe.size());
     std::vector<float> img, txt;
-    linear_f(img, D::kImgLen, D::kDim, D::kInCh, img_lat.data(), W(w, "x_embedder.weight"));
-    linear_f(txt, D::kTxtLen, D::kDim, D::kTxtCh, txt_pe.data(), W(w, "context_embedder.weight"));
+    linear_f(img, D::kImgLen, D::kDim, D::kInCh, img_lat.data(), W(w, "x_embedder.weight"), true);
+    linear_f(txt, D::kTxtLen, D::kDim, D::kTxtCh, txt_pe.data(), W(w, "context_embedder.weight"), true);
     dump_dbg(debug_dir, "03_img0", img);
     dump_dbg(debug_dir, "03_txt0", txt);
 
@@ -429,7 +485,7 @@ void DitModel::step(const std::uint16_t* latents, const std::uint16_t* prompt_em
     layer_norm_rows(img_out.data(), D::kImgLen, D::kDim, D::kEps);
     modulate(img_out.data(), D::kImgLen, D::kDim, out_mod.data(), out_mod.data() + D::kDim);  // scale, shift
     dump_dbg(debug_dir, "07_img_norm_out", img_out);
-    linear_f(g, D::kImgLen, D::kInCh, D::kDim, img_out.data(), W(w, "proj_out.weight"));
+    linear_f(g, D::kImgLen, D::kInCh, D::kDim, img_out.data(), W(w, "proj_out.weight"), true);
 
     out.resize(g.size());
     f32_to_bf16(g.data(), out.data(), g.size());
