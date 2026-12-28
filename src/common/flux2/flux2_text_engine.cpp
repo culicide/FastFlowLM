@@ -30,6 +30,10 @@ inline std::uint64_t flux2_npu_register_weight_ex(const std::string&, const floa
     return 0;
 }
 inline bool flux2_npu_gemm_h(std::uint64_t, const float*, int, float*) { return false; }
+inline void flux2_npu_cache_begin(const std::string&) {}
+inline void flux2_npu_cache_end() {}
+inline bool flux2_npu_cache_lookup(const std::string&, int, int) { return false; }
+inline std::uint64_t flux2_npu_register_cached_id(const std::string&, int, int) { return 0; }
 }  // namespace flm::flux2
 #endif
 #include "flux2_text_attn.hpp"
@@ -131,6 +135,7 @@ void Flux2TextEngine::load(const std::string& dir) {
 
     embed_ = ptr("model.embed_tokens.weight");
     layers_.resize(kLayers);
+    flux2_npu_cache_begin(dir);  // <dir>/packv1.bin (WP5.2): skip packing on hit
     for (int l = 0; l < kLayers; l++) {
         const std::string p = "model.layers." + std::to_string(l) + ".";
         Layer& L = layers_[l];
@@ -143,32 +148,49 @@ void Flux2TextEngine::load(const std::string& dir) {
                         g = p + "mlp.gate_proj.weight", u = p + "mlp.up_proj.weight",
                         dn = p + "mlp.down_proj.weight";
         {
-            std::vector<float> w((size_t)(4 * kHidden + 2 * kNKV * kHD) * kHidden);
-            bf2f_vec(ptr(q), w.data(), (size_t)kNH * kHD * kHidden);
-            bf2f_vec(ptr(k), w.data() + (size_t)kNH * kHD * kHidden, (size_t)kNKV * kHD * kHidden);
-            bf2f_vec(ptr(v), w.data() + (size_t)(kNH + kNKV) * kHD * kHidden,
-                     (size_t)kNKV * kHD * kHidden);
-            L.h_qkv = flux2_npu_register_weight_ex("txt.qkv" + std::to_string(l), w.data(),
-                                                   (kNH + 2 * kNKV) * kHD, kHidden);
+            const std::string nm = "txt.qkv" + std::to_string(l);
+            const int Nq = (kNH + 2 * kNKV) * kHD;
+            L.h_qkv = flux2_npu_cache_lookup(nm, Nq, kHidden)
+                          ? flux2_npu_register_cached_id(nm, Nq, kHidden) : 0;
+            if (!L.h_qkv) {
+                std::vector<float> w((size_t)(4 * kHidden + 2 * kNKV * kHD) * kHidden);
+                bf2f_vec(ptr(q), w.data(), (size_t)kNH * kHD * kHidden);
+                bf2f_vec(ptr(k), w.data() + (size_t)kNH * kHD * kHidden, (size_t)kNKV * kHD * kHidden);
+                bf2f_vec(ptr(v), w.data() + (size_t)(kNH + kNKV) * kHD * kHidden,
+                         (size_t)kNKV * kHD * kHidden);
+                L.h_qkv = flux2_npu_register_weight_ex(nm, w.data(), Nq, kHidden);
+            }
         }
         {
-            std::vector<float> w((size_t)kHiddenPad * kNH * kHD, 0.f);  // zero-padded rows
-            bf2f_vec(ptr(o), w.data(), (size_t)kHidden * kNH * kHD);
-            L.h_o = flux2_npu_register_weight_ex("txt.o" + std::to_string(l), w.data(),
-                                                 kHiddenPad, kNH * kHD);
+            const std::string nm = "txt.o" + std::to_string(l);
+            L.h_o = flux2_npu_cache_lookup(nm, kHiddenPad, kNH * kHD)
+                        ? flux2_npu_register_cached_id(nm, kHiddenPad, kNH * kHD) : 0;
+            if (!L.h_o) {
+                std::vector<float> w((size_t)kHiddenPad * kNH * kHD, 0.f);  // zero-padded rows
+                bf2f_vec(ptr(o), w.data(), (size_t)kHidden * kNH * kHD);
+                L.h_o = flux2_npu_register_weight_ex(nm, w.data(), kHiddenPad, kNH * kHD);
+            }
         }
         {  // gate+up fused [19456, 2560]
-            std::vector<float> w((size_t)2 * kFF * kHidden);
-            bf2f_vec(ptr(g), w.data(), (size_t)kFF * kHidden);
-            bf2f_vec(ptr(u), w.data() + (size_t)kFF * kHidden, (size_t)kFF * kHidden);
-            L.h_gu = flux2_npu_register_weight_ex("txt.gu" + std::to_string(l), w.data(), 2 * kFF,
-                                                  kHidden);
+            const std::string nm = "txt.gu" + std::to_string(l);
+            L.h_gu = flux2_npu_cache_lookup(nm, 2 * kFF, kHidden)
+                         ? flux2_npu_register_cached_id(nm, 2 * kFF, kHidden) : 0;
+            if (!L.h_gu) {
+                std::vector<float> w((size_t)2 * kFF * kHidden);
+                bf2f_vec(ptr(g), w.data(), (size_t)kFF * kHidden);
+                bf2f_vec(ptr(u), w.data() + (size_t)kFF * kHidden, (size_t)kFF * kHidden);
+                L.h_gu = flux2_npu_register_weight_ex(nm, w.data(), 2 * kFF, kHidden);
+            }
         }
         {
-            std::vector<float> w((size_t)kHiddenPad * kFF, 0.f);  // zero-padded rows
-            bf2f_vec(ptr(dn), w.data(), (size_t)kHidden * kFF);
-            L.h_down = flux2_npu_register_weight_ex("txt.down" + std::to_string(l), w.data(),
-                                                    kHiddenPad, kFF);
+            const std::string nm = "txt.down" + std::to_string(l);
+            L.h_down = flux2_npu_cache_lookup(nm, kHiddenPad, kFF)
+                           ? flux2_npu_register_cached_id(nm, kHiddenPad, kFF) : 0;
+            if (!L.h_down) {
+                std::vector<float> w((size_t)kHiddenPad * kFF, 0.f);  // zero-padded rows
+                bf2f_vec(ptr(dn), w.data(), (size_t)kHidden * kFF);
+                L.h_down = flux2_npu_register_weight_ex(nm, w.data(), kHiddenPad, kFF);
+            }
         }
         if (!L.h_qkv || !L.h_o || !L.h_gu || !L.h_down)
             throw std::runtime_error("flux2_text: NPU registration failed (layer " +
@@ -177,6 +199,7 @@ void Flux2TextEngine::load(const std::string& dir) {
                                      " gu=" + std::to_string(L.h_gu) +
                                      " down=" + std::to_string(L.h_down) + ")");
     }
+    flux2_npu_cache_end();
 
     // RoPE tables: theta 1e6, positions 0..kSeq-1, bf16-rounded cos/sin.
     cos_.resize((size_t)kSeq * kHD);

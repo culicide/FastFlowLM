@@ -127,6 +127,14 @@ static bool bfp16_kept(const std::string& name) {
                                name == "proj_out.weight");
 }
 
+// Weights consumed with M < 256 (timestep MLP, modulation): the NPU kernel
+// rejects those, so they must keep their fp32 copy — never pack them.
+static bool is_small_m_weight(const std::string& name) {
+    return name.find("timestep_embedder") != std::string::npos ||
+           name.find("modulation") != std::string::npos ||
+           name == "norm_out.linear.weight";
+}
+
 /// Linear: out[M,N] = bf16grid(A[M,K] * W[N,K]^T). W row-major [N,K].
 /// Under FLM_FLUX2_BFP16=1, activations are quantized to the bfp16 grid at
 /// consumption (like the AIE2 MMUL); `exempt` marks the io layers kept in bf16
@@ -136,6 +144,13 @@ void linear_f(std::vector<float>& out, int M, int N, int K, const float* A, cons
     out.resize(static_cast<std::size_t>(M) * N);
 #ifdef FLM_FLUX2_NPU
     if (flux2_npu_active() && flux2_npu_gemm(A, M, W, N, K, out.data())) return;  // bf16-grid out
+    if (flux2_npu_is_sentinel(W)) {
+        char buf[256];
+        std::snprintf(buf, sizeof(buf),
+                      "flux2_npu: gemm failed for packed weight M=%d N=%d K=%d (no CPU fallback)",
+                      M, N, K);
+        throw std::runtime_error(buf);
+    }
 #endif
     if (g_bfp16 && !(exempt && g_bfp16_keep_io)) {
         std::vector<float> aq(A, A + static_cast<std::size_t>(M) * K);
@@ -311,12 +326,6 @@ void build_rope(const std::int64_t* txt_ids, const std::int64_t* img_ids,
     }
 }
 
-const float* W(const std::map<std::string, std::vector<float>>& w, const std::string& n) {
-    auto it = w.find(n);
-    if (it == w.end()) throw std::runtime_error("flux2_dit: missing weight " + n);
-    return it->second.data();
-}
-
 void dump_dbg(const std::string& dir, const char* name, const std::vector<float>& v) {
     if (dir.empty()) return;
     std::ofstream f(dir + "/" + name + ".bin", std::ios::binary);
@@ -338,32 +347,68 @@ void DitModel::load(const std::string& dir) {
         throw std::runtime_error("flux2_dit: manifest dtype must be bf16 or bfp16");
     std::ifstream wf(dir + "/weights.bin", std::ios::binary);
     if (!wf) throw std::runtime_error("flux2_dit: no weights.bin in " + dir);
+#ifdef FLM_FLUX2_NPU
+    flux2_npu_cache_begin(dir);  // <dir>/packv1.bin: skip conversion+packing on hit
+#endif
+    const bool load_timing = std::getenv("FLM_FLUX2_LOAD_TIMING") != nullptr;
+    double t_io = 0, t_conv = 0, t_pack = 0, t_cache = 0;
+    const auto now_s = [] { return std::chrono::duration<double>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count(); };
     for (auto& [name, info] : man["tensors"].items()) {
         const auto off = info["offset"].get<std::int64_t>();
         std::int64_t numel = 1;
         bool matrix = info["shape"].size() >= 2;  // 1-D norm gains stay bf16
         for (auto s : info["shape"]) numel *= s.get<std::int64_t>();
+#ifdef FLM_FLUX2_NPU
+        if (info["shape"].size() == 2 && flux2_npu_active() && !is_small_m_weight(name)) {
+            const int N = static_cast<int>(info["shape"][0].get<int64_t>());
+            const int K = static_cast<int>(info["shape"][1].get<int64_t>());
+            const double t0 = load_timing ? now_s() : 0;
+            if (const float* s = flux2_npu_cache_lookup(name, N, K)
+                                    ? flux2_npu_register_cached(name, N, K)
+                                    : nullptr) {
+                ext_[name] = s;  // packed bytes already on disk: no read, no fp32
+                if (load_timing) t_cache += now_s() - t0;
+                continue;
+            }
+        }
+#endif
+        double t0 = load_timing ? now_s() : 0;
         std::vector<std::uint16_t> raw(numel);
         wf.seekg(off * 2);
         wf.read(reinterpret_cast<char*>(raw.data()), numel * 2);
-        auto& dst = w_[name];
-        dst.resize(numel);
-        for (std::int64_t i = 0; i < numel; ++i) dst[i] = bf16_bits_to_f32(raw[i]);
-        if (g_bfp16 && matrix && !bfp16_kept(name)) bfp16_quant(dst.data(), dst.size());
+        double t1 = load_timing ? now_s() : 0;
+        std::vector<float> tmp(numel);
+        for (std::int64_t i = 0; i < numel; ++i) tmp[i] = bf16_bits_to_f32(raw[i]);
+        if (g_bfp16 && matrix && !bfp16_kept(name)) bfp16_quant(tmp.data(), tmp.size());
+        double t2 = load_timing ? now_s() : 0;
 #ifdef FLM_FLUX2_NPU
-        if (info["shape"].size() == 2)
-            flux2_npu_register_weight(name, dst.data(),
-                                      static_cast<int>(info["shape"][0].get<int64_t>()),
-                                      static_cast<int>(info["shape"][1].get<int64_t>()));
+        if (info["shape"].size() == 2 && flux2_npu_active() && !is_small_m_weight(name)) {
+            const int N = static_cast<int>(info["shape"][0].get<int64_t>());
+            const int K = static_cast<int>(info["shape"][1].get<int64_t>());
+            if (const float* s = flux2_npu_register_weight(name, tmp.data(), N, K)) {
+                ext_[name] = s;  // packed; fp32 copy dropped (WP5.2 RAM saving)
+                if (load_timing) { t_io += t1 - t0; t_conv += t2 - t1; t_pack += now_s() - t2; }
+                continue;
+            }
+        }
 #endif
+        w_[name] = std::move(tmp);
+        if (load_timing) { t_io += t1 - t0; t_conv += t2 - t1; }
     }
+#ifdef FLM_FLUX2_NPU
+    flux2_npu_cache_end();
+#endif
+    if (load_timing)
+        std::printf("[load] dit: io=%.2fs conv=%.2fs pack=%.2fs cached=%.2fs\n", t_io, t_conv,
+                    t_pack, t_cache);
+    std::fflush(stdout);
     loaded_ = true;
 }
 
 void DitModel::step(const std::uint16_t* latents, const std::uint16_t* prompt_embeds,
                     const std::int64_t* txt_ids, const std::int64_t* img_ids,
                     float timestep, std::vector<std::uint16_t>& out) {
-    const auto& w = w_;
     // ---- 1. timestep embedding (pipeline passes t/1000; model multiplies by 1000)
     const float t1000 = rbf(rbf(timestep) * 1000.0f);
     std::vector<float> tproj(256);
@@ -380,9 +425,9 @@ void DitModel::step(const std::uint16_t* latents, const std::uint16_t* prompt_em
     }
     dump_dbg(debug_dir, "00_tproj", tproj);
     std::vector<float> temb, temb2;
-    linear_f(temb, 1, D::kDim, 256, tproj.data(), W(w, "time_guidance_embed.timestep_embedder.linear_1.weight"));
+    linear_f(temb, 1, D::kDim, 256, tproj.data(), W("time_guidance_embed.timestep_embedder.linear_1.weight"));
     for (auto& x : temb) x = rbf(x / (1.0f + std::exp(-x)));  // SiLU
-    linear_f(temb2, 1, D::kDim, D::kDim, temb.data(), W(w, "time_guidance_embed.timestep_embedder.linear_2.weight"));
+    linear_f(temb2, 1, D::kDim, D::kDim, temb.data(), W("time_guidance_embed.timestep_embedder.linear_2.weight"));
     temb = std::move(temb2);
     dump_dbg(debug_dir, "01_temb", temb);
 
@@ -390,9 +435,9 @@ void DitModel::step(const std::uint16_t* latents, const std::uint16_t* prompt_em
     std::vector<float> silu_temb(D::kDim);
     for (int i = 0; i < D::kDim; ++i) silu_temb[i] = rbf(temb[i] / (1.0f + std::exp(-temb[i])));
     std::vector<float> mod_img, mod_txt, mod_single;
-    linear_f(mod_img, 1, 6 * D::kDim, D::kDim, silu_temb.data(), W(w, "double_stream_modulation_img.linear.weight"));
-    linear_f(mod_txt, 1, 6 * D::kDim, D::kDim, silu_temb.data(), W(w, "double_stream_modulation_txt.linear.weight"));
-    linear_f(mod_single, 1, 3 * D::kDim, D::kDim, silu_temb.data(), W(w, "single_stream_modulation.linear.weight"));
+    linear_f(mod_img, 1, 6 * D::kDim, D::kDim, silu_temb.data(), W("double_stream_modulation_img.linear.weight"));
+    linear_f(mod_txt, 1, 6 * D::kDim, D::kDim, silu_temb.data(), W("double_stream_modulation_txt.linear.weight"));
+    linear_f(mod_single, 1, 3 * D::kDim, D::kDim, silu_temb.data(), W("single_stream_modulation.linear.weight"));
     dump_dbg(debug_dir, "02_mod_img", mod_img);
     dump_dbg(debug_dir, "02_mod_txt", mod_txt);
     dump_dbg(debug_dir, "02_mod_single", mod_single);
@@ -402,8 +447,8 @@ void DitModel::step(const std::uint16_t* latents, const std::uint16_t* prompt_em
     bf16_to_f32(latents, img_lat.data(), img_lat.size());
     bf16_to_f32(prompt_embeds, txt_pe.data(), txt_pe.size());
     std::vector<float> img, txt;
-    linear_f(img, D::kImgLen, D::kDim, D::kInCh, img_lat.data(), W(w, "x_embedder.weight"), true);
-    linear_f(txt, D::kTxtLen, D::kDim, D::kTxtCh, txt_pe.data(), W(w, "context_embedder.weight"), true);
+    linear_f(img, D::kImgLen, D::kDim, D::kInCh, img_lat.data(), W("x_embedder.weight"), true);
+    linear_f(txt, D::kTxtLen, D::kDim, D::kTxtCh, txt_pe.data(), W("context_embedder.weight"), true);
     dump_dbg(debug_dir, "03_img0", img);
     dump_dbg(debug_dir, "03_txt0", txt);
 
@@ -428,16 +473,16 @@ void DitModel::step(const std::uint16_t* latents, const std::uint16_t* prompt_em
         modulate(b.data(), D::kTxtLen, D::kDim, mt + D::kDim, mt);            // c_scale_msa, c_shift_msa
         // qkv (img side: to_q/k/v ; txt side: add_q/k_proj, add_v_proj)
         std::vector<float> qi, ki, vi, qt, kt, vt;
-        linear_f_qkv(qi, ki, vi, D::kImgLen, D::kDim, D::kDim, a.data(), W(w, p + "attn.to_q.weight"),
-                     W(w, p + "attn.to_k.weight"), W(w, p + "attn.to_v.weight"));
+        linear_f_qkv(qi, ki, vi, D::kImgLen, D::kDim, D::kDim, a.data(), W(p + "attn.to_q.weight"),
+                     W(p + "attn.to_k.weight"), W(p + "attn.to_v.weight"));
         linear_f_qkv(qt, kt, vt, D::kTxtLen, D::kDim, D::kDim, b.data(),
-                     W(w, p + "attn.add_q_proj.weight"), W(w, p + "attn.add_k_proj.weight"),
-                     W(w, p + "attn.add_v_proj.weight"));
+                     W(p + "attn.add_q_proj.weight"), W(p + "attn.add_k_proj.weight"),
+                     W(p + "attn.add_v_proj.weight"));
         // QK RMSNorm BEFORE RoPE
-        rmsnorm_heads(qi.data(), D::kImgLen * D::kHeads, W(w, p + "attn.norm_q.weight"), D::kEps);
-        rmsnorm_heads(ki.data(), D::kImgLen * D::kHeads, W(w, p + "attn.norm_k.weight"), D::kEps);
-        rmsnorm_heads(qt.data(), D::kTxtLen * D::kHeads, W(w, p + "attn.norm_added_q.weight"), D::kEps);
-        rmsnorm_heads(kt.data(), D::kTxtLen * D::kHeads, W(w, p + "attn.norm_added_k.weight"), D::kEps);
+        rmsnorm_heads(qi.data(), D::kImgLen * D::kHeads, W(p + "attn.norm_q.weight"), D::kEps);
+        rmsnorm_heads(ki.data(), D::kImgLen * D::kHeads, W(p + "attn.norm_k.weight"), D::kEps);
+        rmsnorm_heads(qt.data(), D::kTxtLen * D::kHeads, W(p + "attn.norm_added_q.weight"), D::kEps);
+        rmsnorm_heads(kt.data(), D::kTxtLen * D::kHeads, W(p + "attn.norm_added_k.weight"), D::kEps);
         // concat [txt | img]
         std::vector<float> q(D::kSeqLen * D::kDim), k(D::kSeqLen * D::kDim), v(D::kSeqLen * D::kDim);
         std::memcpy(q.data(), qt.data(), qt.size() * sizeof(float));
@@ -457,25 +502,25 @@ void DitModel::step(const std::uint16_t* latents, const std::uint16_t* prompt_em
         std::vector<float> attn_out(D::kSeqLen * D::kDim);
         joint_attention(attn_out.data(), q.data(), k.data(), v.data(), D::kSeqLen);
         std::vector<float> o_txt, o_img;
-        linear_f(o_txt, D::kTxtLen, D::kDim, D::kDim, attn_out.data(), W(w, p + "attn.to_add_out.weight"));
+        linear_f(o_txt, D::kTxtLen, D::kDim, D::kDim, attn_out.data(), W(p + "attn.to_add_out.weight"));
         linear_f(o_img, D::kImgLen, D::kDim, D::kDim,
-                 attn_out.data() + static_cast<std::size_t>(D::kTxtLen) * D::kDim, W(w, p + "attn.to_out.0.weight"));
+                 attn_out.data() + static_cast<std::size_t>(D::kTxtLen) * D::kDim, W(p + "attn.to_out.0.weight"));
         // gated residuals
         add_gated(img.data(), D::kImgLen, D::kDim, mi + 2 * D::kDim, o_img.data());  // gate_msa
         add_gated(txt.data(), D::kTxtLen, D::kDim, mt + 2 * D::kDim, o_txt.data());  // c_gate_msa
         // FF img
         c = img; layer_norm_rows(c.data(), D::kImgLen, D::kDim, D::kEps);
         modulate(c.data(), D::kImgLen, D::kDim, mi + 4 * D::kDim, mi + 3 * D::kDim);  // scale_mlp, shift_mlp
-        linear_f(d, D::kImgLen, 2 * D::kMlpInner, D::kDim, c.data(), W(w, p + "ff.linear_in.weight"));
+        linear_f(d, D::kImgLen, 2 * D::kMlpInner, D::kDim, c.data(), W(p + "ff.linear_in.weight"));
         swiglu(d.data(), D::kImgLen, D::kMlpInner, e);
-        linear_f(f, D::kImgLen, D::kDim, D::kMlpInner, e.data(), W(w, p + "ff.linear_out.weight"));
+        linear_f(f, D::kImgLen, D::kDim, D::kMlpInner, e.data(), W(p + "ff.linear_out.weight"));
         add_gated(img.data(), D::kImgLen, D::kDim, mi + 5 * D::kDim, f.data());       // gate_mlp
         // FF txt
         c = txt; layer_norm_rows(c.data(), D::kTxtLen, D::kDim, D::kEps);
         modulate(c.data(), D::kTxtLen, D::kDim, mt + 4 * D::kDim, mt + 3 * D::kDim);
-        linear_f(d, D::kTxtLen, 2 * D::kMlpInner, D::kDim, c.data(), W(w, p + "ff_context.linear_in.weight"));
+        linear_f(d, D::kTxtLen, 2 * D::kMlpInner, D::kDim, c.data(), W(p + "ff_context.linear_in.weight"));
         swiglu(d.data(), D::kTxtLen, D::kMlpInner, e);
-        linear_f(f, D::kTxtLen, D::kDim, D::kMlpInner, e.data(), W(w, p + "ff_context.linear_out.weight"));
+        linear_f(f, D::kTxtLen, D::kDim, D::kMlpInner, e.data(), W(p + "ff_context.linear_out.weight"));
         add_gated(txt.data(), D::kTxtLen, D::kDim, mt + 5 * D::kDim, f.data());       // c_gate_mlp
         if (blk == 0) { dump_dbg(debug_dir, "05_img_b0", img); dump_dbg(debug_dir, "05_txt_b0", txt); }
     }
@@ -492,7 +537,7 @@ void DitModel::step(const std::uint16_t* latents, const std::uint16_t* prompt_em
         modulate(a.data(), D::kSeqLen, D::kDim, ms + D::kDim, ms);
         if (blk == 0) dump_dbg(debug_dir, "06f_a", a);
         linear_f(b, D::kSeqLen, 3 * D::kDim + 2 * D::kMlpInner, D::kDim, a.data(),
-                 W(w, p + "attn.to_qkv_mlp_proj.weight"));
+                 W(p + "attn.to_qkv_mlp_proj.weight"));
         if (blk == 0) dump_dbg(debug_dir, "06g_b", b);
         // split qkv | mlp
         std::vector<float> q(D::kSeqLen * D::kDim), k(D::kSeqLen * D::kDim), v(D::kSeqLen * D::kDim);
@@ -502,8 +547,8 @@ void DitModel::step(const std::uint16_t* latents, const std::uint16_t* prompt_em
             std::memcpy(k.data() + static_cast<std::size_t>(s) * D::kDim, row + D::kDim, D::kDim * sizeof(float));
             std::memcpy(v.data() + static_cast<std::size_t>(s) * D::kDim, row + 2 * D::kDim, D::kDim * sizeof(float));
         }
-        rmsnorm_heads(q.data(), D::kSeqLen * D::kHeads, W(w, p + "attn.norm_q.weight"), D::kEps);
-        rmsnorm_heads(k.data(), D::kSeqLen * D::kHeads, W(w, p + "attn.norm_k.weight"), D::kEps);
+        rmsnorm_heads(q.data(), D::kSeqLen * D::kHeads, W(p + "attn.norm_q.weight"), D::kEps);
+        rmsnorm_heads(k.data(), D::kSeqLen * D::kHeads, W(p + "attn.norm_k.weight"), D::kEps);
         rope_apply(q.data(), D::kSeqLen, cos_t.data(), sin_t.data());
         rope_apply(k.data(), D::kSeqLen, cos_t.data(), sin_t.data());
         if (blk == 0) {
@@ -553,7 +598,7 @@ void DitModel::step(const std::uint16_t* latents, const std::uint16_t* prompt_em
             std::memcpy(dst + D::kDim, c.data() + static_cast<std::size_t>(s) * D::kMlpInner,
                         D::kMlpInner * sizeof(float));
         }
-        linear_f(d, D::kSeqLen, D::kDim, D::kDim + D::kMlpInner, cat.data(), W(w, p + "attn.to_out.weight"));
+        linear_f(d, D::kSeqLen, D::kDim, D::kDim + D::kMlpInner, cat.data(), W(p + "attn.to_out.weight"));
         add_gated(x.data(), D::kSeqLen, D::kDim, ms + 2 * D::kDim, d.data());  // gate
         if (blk == 0) dump_dbg(debug_dir, "06_x_s0", x);
         if (blk == 0) dump_dbg(debug_dir, "06b_x_out", x);
@@ -562,11 +607,11 @@ void DitModel::step(const std::uint16_t* latents, const std::uint16_t* prompt_em
     // ---- 7. drop txt tokens, norm_out (AdaLayerNormContinuous), proj_out
     std::vector<float> img_out(x.begin() + static_cast<std::size_t>(D::kTxtLen) * D::kDim, x.end());
     std::vector<float> out_mod;
-    linear_f(out_mod, 1, 2 * D::kDim, D::kDim, silu_temb.data(), W(w, "norm_out.linear.weight"));
+    linear_f(out_mod, 1, 2 * D::kDim, D::kDim, silu_temb.data(), W("norm_out.linear.weight"));
     layer_norm_rows(img_out.data(), D::kImgLen, D::kDim, D::kEps);
     modulate(img_out.data(), D::kImgLen, D::kDim, out_mod.data(), out_mod.data() + D::kDim);  // scale, shift
     dump_dbg(debug_dir, "07_img_norm_out", img_out);
-    linear_f(g, D::kImgLen, D::kInCh, D::kDim, img_out.data(), W(w, "proj_out.weight"), true);
+    linear_f(g, D::kImgLen, D::kInCh, D::kDim, img_out.data(), W("proj_out.weight"), true);
 
     out.resize(g.size());
     f32_to_bf16(g.data(), out.data(), g.size());

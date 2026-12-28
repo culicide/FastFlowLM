@@ -3,15 +3,21 @@
 #include "flux2_npu_engine.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <tuple>
 #include <unordered_map>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 #include "npu_utils/npu_utils.hpp"
@@ -89,9 +95,73 @@ struct GemmApp {
 };
 
 struct WEnt {
-    std::vector<uint8_t> packed;  // full [N,K] packed layout
+    std::vector<uint8_t> packed;  // full [N,K] packed layout (owned)
+    const uint8_t* ext = nullptr; // or: pointer into the mmap'd packv1.bin cache
+    std::size_t bytes_ = 0;
     int N = 0, K = 0;
+    const uint8_t* data() const { return ext ? ext : packed.data(); }
 };
+
+// --- sentinel pointers (WP5.2) ----------------------------------------------
+// Registered weights are keyed by a never-dereferenceable pointer so the fp32
+// source can be freed right after packing. A CPU fallback must never receive
+// one; linear_f checks flux2_npu_is_sentinel() and throws instead.
+constexpr std::uintptr_t kSentBase = 0xF10E00000000ull;
+std::atomic<std::uintptr_t> g_sent_next{kSentBase};
+const float* new_sentinel() {
+    return reinterpret_cast<const float*>(g_sent_next.fetch_add(64));
+}
+
+// --- packed-weights disk cache (WP5.2) --------------------------------------
+// <dir>/packv1.bin: FLP1 header + entries {name,N,K,bytes,data}; validated
+// against weights.bin mtime+size. Hit = mmap, zero copy. Miss = fresh pack,
+// cache_end() writes the file for the next start.
+struct PackCache {
+    struct Key {
+        std::string name; int N, K;
+        bool operator<(const Key& o) const {
+            return std::tie(name, N, K) < std::tie(o.name, o.N, o.K);
+        }
+    };
+    struct Entry { uint64_t off, bytes; };
+    bool active = false, valid = false;
+    std::string path, dir;
+    const uint8_t* base = nullptr;
+    uint64_t fsize = 0;
+    std::map<Key, Entry> idx;
+    struct Rec { std::string name; int N, K; const uint8_t* data; uint64_t bytes; };
+    std::vector<Rec> recs;  // packed during this phase (miss path)
+};
+PackCache g_cache;
+
+constexpr char kPackMagic[4] = {'F', 'L', 'P', '1'};
+
+bool load_file_stat(const std::string& f, uint64_t& mtime_ns, uint64_t& size) {
+    struct stat st;
+    if (::stat(f.c_str(), &st) != 0) return false;
+    mtime_ns = static_cast<uint64_t>(st.st_mtim.tv_sec) * 1000000000ull + st.st_mtim.tv_nsec;
+    size = static_cast<uint64_t>(st.st_size);
+    return true;
+}
+
+void cache_parse(PackCache& c) {
+    // entry: u32 nlen | u32 N | u32 K | u32 pad | u64 bytes | name | data
+    uint64_t pos = 32;  // after header (magic, mtime, size, count)
+    while (pos + 24 <= c.fsize) {
+        const uint8_t* p = c.base + pos;
+        uint32_t nlen, N, K;
+        uint64_t bytes;
+        std::memcpy(&nlen, p, 4);
+        std::memcpy(&N, p + 4, 4);
+        std::memcpy(&K, p + 8, 4);
+        std::memcpy(&bytes, p + 16, 8);
+        if (nlen == 0 || nlen > 256 || pos + 24 + nlen + bytes > c.fsize) break;
+        c.idx[PackCache::Key{std::string(reinterpret_cast<const char*>(p + 24), nlen),
+                             static_cast<int>(N), static_cast<int>(K)}] =
+            {pos + 24 + nlen, bytes};
+        pos += 24 + nlen + bytes;
+    }
+}
 
 struct Engine {
     xrt::device dev{0};
@@ -181,28 +251,142 @@ static bool pack_went(WEnt& ent, const float* w, int N, int K) {
     ent.N = N;
     ent.K = K;
     ent.packed.resize(bfp16_gemm::w_bytes(N, K));
+    ent.bytes_ = ent.packed.size();
     pack_w(ent.packed.data(), wb.data(), N, K);
     return true;
 }
 
-void flux2_npu_register_weight(const std::string& name, const float* w, int N, int K) {
-    if (!flux2_npu_active()) return;
+const float* flux2_npu_register_weight(const std::string& name, const float* w, int N, int K) {
+    if (!flux2_npu_active()) return nullptr;
     WEnt ent;
-    if (!pack_went(ent, w, N, K)) return;
+    if (!pack_went(ent, w, N, K)) return nullptr;
+    const float* sent = new_sentinel();
+    if (g_cache.active) g_cache.recs.push_back({name, N, K, nullptr, ent.bytes_});
     std::lock_guard<std::mutex> lk(g_eng->mu);
-    g_eng->by_ptr.emplace(w, std::move(ent));
-    (void)name;
+    auto it = g_eng->by_ptr.emplace(sent, std::move(ent)).first;
+    if (g_cache.active) g_cache.recs.back().data = it->second.data();
+    return sent;
 }
 
 std::uint64_t flux2_npu_register_weight_ex(const std::string& name, const float* w, int N, int K) {
     if (!flux2_npu_active()) return 0;
     WEnt ent;
     if (!pack_went(ent, w, N, K)) return 0;
+    if (g_cache.active) g_cache.recs.push_back({name, N, K, nullptr, ent.bytes_});
     std::lock_guard<std::mutex> lk(g_eng->mu);
     const std::uint64_t id = g_eng->next_id++;
-    g_eng->by_id.emplace(id, std::move(ent));
-    (void)name;
+    auto it = g_eng->by_id.emplace(id, std::move(ent)).first;
+    if (g_cache.active) g_cache.recs.back().data = it->second.data();
     return id;
+}
+
+// --- disk cache entry points -------------------------------------------------
+void flux2_npu_cache_begin(const std::string& dir) {
+    if (!flux2_npu_active()) return;
+    g_cache = PackCache{};
+    g_cache.active = true;
+    g_cache.dir = dir;
+    uint64_t mtime = 0, size = 0;
+    if (!load_file_stat(dir + "/weights.bin", mtime, size)) return;
+    g_cache.path = dir + "/packv1.bin";
+    struct stat st;
+    if (::stat(g_cache.path.c_str(), &st) != 0) return;
+    const int fd = ::open(g_cache.path.c_str(), O_RDONLY);
+    if (fd < 0) return;
+    void* base = ::mmap(nullptr, static_cast<size_t>(st.st_size), PROT_READ, MAP_PRIVATE, fd, 0);
+    ::close(fd);
+    if (base == MAP_FAILED) return;
+    const uint8_t* p = static_cast<const uint8_t*>(base);
+    uint64_t cm = 0, cs = 0;
+    if (st.st_size < 32 || std::memcmp(p, kPackMagic, 4) != 0) {
+        ::munmap(base, static_cast<size_t>(st.st_size));
+        return;
+    }
+    std::memcpy(&cm, p + 4, 8);
+    std::memcpy(&cs, p + 12, 8);
+    if (cm != mtime || cs != size) {  // weights.bin changed: rebuild
+        ::munmap(base, static_cast<size_t>(st.st_size));
+        return;
+    }
+    g_cache.base = p;
+    g_cache.fsize = static_cast<uint64_t>(st.st_size);
+    g_cache.valid = true;
+    cache_parse(g_cache);
+    std::fprintf(stderr, "flux2_npu: pack cache hit %s (%zu entries)\n", g_cache.path.c_str(),
+                 g_cache.idx.size());
+}
+
+bool flux2_npu_cache_lookup(const std::string& name, int N, int K) {
+    return g_cache.valid && g_cache.idx.count(PackCache::Key{name, N, K}) > 0;
+}
+
+static WEnt cached_went(const std::string& name, int N, int K) {
+    const auto it = g_cache.idx.find(PackCache::Key{name, N, K});
+    WEnt ent;
+    ent.ext = g_cache.base + it->second.off;
+    ent.bytes_ = it->second.bytes;
+    ent.N = N;
+    ent.K = K;
+    return ent;
+}
+
+const float* flux2_npu_register_cached(const std::string& name, int N, int K) {
+    if (!g_cache.valid || !flux2_npu_cache_lookup(name, N, K)) return nullptr;
+    const float* sent = new_sentinel();
+    std::lock_guard<std::mutex> lk(g_eng->mu);
+    g_eng->by_ptr.emplace(sent, cached_went(name, N, K));
+    return sent;
+}
+
+std::uint64_t flux2_npu_register_cached_id(const std::string& name, int N, int K) {
+    if (!g_cache.valid || !flux2_npu_cache_lookup(name, N, K)) return 0;
+    std::lock_guard<std::mutex> lk(g_eng->mu);
+    const std::uint64_t id = g_eng->next_id++;
+    g_eng->by_id.emplace(id, cached_went(name, N, K));
+    return id;
+}
+
+void flux2_npu_cache_end() {
+    if (!g_cache.active) return;
+    if (!g_cache.valid && !g_cache.recs.empty()) {
+        uint64_t mtime = 0, size = 0;
+        load_file_stat(g_cache.dir + "/weights.bin", mtime, size);
+        std::ofstream out(g_cache.path, std::ios::binary | std::ios::trunc);
+        if (out) {
+            char hdr[32] = {0};
+            std::memcpy(hdr, kPackMagic, 4);
+            std::memcpy(hdr + 4, &mtime, 8);
+            std::memcpy(hdr + 12, &size, 8);
+            const uint64_t count = g_cache.recs.size();
+            std::memcpy(hdr + 20, &count, 8);
+            out.write(hdr, 32);
+            for (const auto& r : g_cache.recs) {
+                char ehdr[24] = {0};
+                const uint32_t nlen = static_cast<uint32_t>(r.name.size());
+                std::memcpy(ehdr, &nlen, 4);
+                const int32_t N = r.N, K = r.K;
+                std::memcpy(ehdr + 4, &N, 4);
+                std::memcpy(ehdr + 8, &K, 4);
+                std::memcpy(ehdr + 16, &r.bytes, 8);
+                out.write(ehdr, 24);
+                out.write(r.name.data(), nlen);
+                out.write(reinterpret_cast<const char*>(r.data), static_cast<std::streamsize>(r.bytes));
+            }
+            out.close();
+            std::fprintf(stderr, "flux2_npu: pack cache written %s (%zu entries)\n",
+                         g_cache.path.c_str(), g_cache.recs.size());
+        } else {
+            std::fprintf(stderr, "flux2_npu: pack cache write FAILED %s\n", g_cache.path.c_str());
+        }
+    }
+    // keep the mmap alive: registered entries still point into it
+    g_cache.active = false;
+    g_cache.recs.clear();
+}
+
+bool flux2_npu_is_sentinel(const float* p) {
+    const std::uintptr_t u = reinterpret_cast<std::uintptr_t>(p);
+    return u >= kSentBase && u < g_sent_next.load();
 }
 
 bool flux2_npu_gemm_h(std::uint64_t handle, const float* A, int M, float* out) {
@@ -276,7 +460,7 @@ bool gemm_core(const WEnt& ent, const float* A, int M, int N, int K, float* out)
             auto* by = &*ga->by;
             std::memcpy(bx->data(), xchunk, xbytes);
             // packed layout is contiguous per nb block: slice [n0/1024, (n0+n)/1024)
-            std::memcpy(bw->data(), ent.packed.data() + w_nb_bytes * (n0 / 1024), bw->size());
+            std::memcpy(bw->data(), ent.data() + w_nb_bytes * (n0 / 1024), bw->size());
             std::fill(by->data(), by->data() + static_cast<size_t>(rows) * n, bf16{0});
             bx->sync_to_device();
             bw->sync_to_device();
@@ -330,10 +514,10 @@ bool flux2_npu_gemm_fused3(const float* A, int M, const float* W1, const float* 
             WEnt f;
             f.N = 3 * N;
             f.K = K;
-            f.packed.reserve(i1->second.packed.size() + i2->second.packed.size() +
-                             i3->second.packed.size());
+            f.packed.reserve(i1->second.bytes_ + i2->second.bytes_ + i3->second.bytes_);
             for (const WEnt* e : {&i1->second, &i2->second, &i3->second})
-                f.packed.insert(f.packed.end(), e->packed.begin(), e->packed.end());
+                f.packed.insert(f.packed.end(), e->data(), e->data() + e->bytes_);
+            f.bytes_ = f.packed.size();
             fit = g_eng->fused3.emplace(key, std::move(f)).first;
             std::fprintf(stderr, "flux2_npu: fused qkv N=%d K=%d (1 GEMM for 3 projections)\n", 3 * N, K);
         }

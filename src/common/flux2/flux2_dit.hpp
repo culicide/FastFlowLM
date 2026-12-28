@@ -66,6 +66,14 @@ public:
 
 private:
     std::map<std::string, std::vector<float>> w_;  // name -> fp32 values
+    // 2-D weights packed for the NPU (WP5.2): keyed by sentinel pointer in the
+    // engine; no fp32 copy is kept. W() resolves either map.
+    std::map<std::string, const float*> ext_;
+    const float* W(const std::string& n) const {
+        auto e = ext_.find(n);
+        if (e != ext_.end()) return e->second;
+        return w_.at(n).data();
+    }
     bool loaded_ = false;
 };
 

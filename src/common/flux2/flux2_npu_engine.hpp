@@ -14,13 +14,31 @@ bool flux2_npu_init(const std::string& gemm_xclbin, const std::string& attn_xclb
 bool flux2_npu_active();
 
 /// register a bf16-grid weight [N,K] (fp32 values) for NPU execution; packs it
-/// once. ptr identity is later used by flux2_npu_gemm to find the packed copy.
-void flux2_npu_register_weight(const std::string& name, const float* w, int N, int K);
+/// once. Returns a stable sentinel pointer to key future flux2_npu_gemm calls
+/// (the fp32 source may be freed afterwards), or nullptr if the shape is
+/// rejected (caller keeps the fp32 copy for the CPU fallback).
+const float* flux2_npu_register_weight(const std::string& name, const float* w, int N, int K);
 
 /// Handle variant: returns a non-zero id (0 on failure) instead of keying on
-/// the source pointer, so the caller may free the fp32 source after packing.
+/// a sentinel, so the caller may free the fp32 source after packing.
 /// Used by the text encoder, whose fused weights are built once at load.
 std::uint64_t flux2_npu_register_weight_ex(const std::string& name, const float* w, int N, int K);
+
+// --- packed-weights disk cache (WP5.2) -------------------------------------
+// Wrap a load phase: cache_begin(dir) tries <dir>/packv1.bin, validated
+// against weights.bin (mtime+size). On hit, register_cached() attaches the
+// mmap'd packed bytes without any conversion/packing; on miss, every packed
+// weight of the phase is appended and cache_end() writes the file. The packed
+// bytes are byte-identical to a fresh pack (layout version = file magic).
+void flux2_npu_cache_begin(const std::string& dir);
+void flux2_npu_cache_end();
+bool flux2_npu_cache_lookup(const std::string& name, int N, int K);
+const float* flux2_npu_register_cached(const std::string& name, int N, int K);
+std::uint64_t flux2_npu_register_cached_id(const std::string& name, int N, int K);
+
+/// true if p was returned by register_weight/register_cached (never
+/// dereferenceable as fp32 — CPU fallback must not touch it).
+bool flux2_npu_is_sentinel(const float* p);
 
 /// out[M,N] = A[M,K] @ W[N,K]^T for a handle-registered weight (N,K implied).
 bool flux2_npu_gemm_h(std::uint64_t handle, const float* A, int M, float* out);
