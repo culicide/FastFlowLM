@@ -150,9 +150,10 @@ texte 2,8 s + DiT 4×6,8 s + VAE 2,0 s ≈ **32 s** ; premier run après boot �
   à la géométrie 1536 ; GEMM M≥256 ⇒ min 256×256 px.
   Gates : run_test 512 ALL PASS (mean 5,335, PSNR 27,13) ; 768×768 (52 s),
   1024×576 (51 s), 1024×1024 (92 s) — images valides, non-carré OK.
-- **Tuilage VAE** (`2b66892`) : `FLM_VAE_TILE=<px latent>` (+`_HALO`, défaut 8) :
-  tuiles chevauchantes à halo, fenêtre linéaire, GN/attention par tuile
-  (approximation, comme diffusers). Défaut sans env : chemin bit-identique.
+- **Tuilage VAE** (`2b66892`, `2e7a24f`) : **automatique > 512×512** (tuile 64,
+  halo 16, fenêtre linéaire, GN/attention par tuile — approximation comme
+  diffusers) ; ≤ 512×512 : décodage complet bit-identique. Surcharge
+  `FLM_VAE_TILE` (0 = jamais) / `FLM_VAE_TILE_HALO`.
   1024×1024 : pic RSS **16,0 → 10,8 GB**, aucune couture visible (PSNR 29,5 dB
   vs décodage complet, mean 6,9/255).
 - **CLI `flm image`** (`9a566d9`) : `flm image "<prompt>" [--size WxH] [--seed N]

@@ -682,16 +682,29 @@ float tile_window(int r, int len, int halo_lo, int halo_hi) {
 }  // namespace
 
 void VaeDecoder::decode(const float* z, int lat_h, int lat_w, std::vector<float>& out) {
-    static const int tile = [] {
+    // FLM_VAE_TILE: manual tile size in latent px (0 = never tile). Unset = auto:
+    // tile images larger than 512x512 (bit-identical full decode at <= 512).
+    static const int tile_manual = [] {
         const char* e = std::getenv("FLM_VAE_TILE");
-        return e ? std::atoi(e) : 0;
+        return e ? std::atoi(e) : -1;
     }();
-    static const int halo = [] {
+    static const int halo_manual = [] {
         const char* e = std::getenv("FLM_VAE_TILE_HALO");
-        return e ? std::atoi(e) : 8;
+        return e ? std::atoi(e) : -1;
     }();
+    int tile = tile_manual;
+    int halo = halo_manual;
+    if (tile < 0) {  // auto
+        if (static_cast<long long>(lat_h) * lat_w > 64LL * 64) {
+            tile = 64;
+            if (halo < 0) halo = 16;  // validated: no visible seams at 1024x1024
+        } else {
+            tile = 0;
+        }
+    }
+    if (halo < 0) halo = 8;
     if (tile <= 0 || 2 * halo >= tile || (lat_h <= tile && lat_w <= tile)) {
-        decode_impl(z, lat_h, lat_w, out);  // untiled (default path)
+        decode_impl(z, lat_h, lat_w, out);  // untiled
         return;
     }
     const int stride = tile - 2 * halo;
