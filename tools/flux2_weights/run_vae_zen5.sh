@@ -1,37 +1,27 @@
 #!/usr/bin/env bash
-# Phase 2 step 1 on the Zen 5 target (Strix Halo, x86-64 AVX-512).
+# Phase 2 step 1 on the Zen 5 target (ai-serv-003, Ryzen AI MAX+ 395, via docker — no sudo needed).
 # Usage:
-#   HOST=local@192.168.68.65 PORT=61189 KEY=~/.ssh/local4ai_ed25519 ./run_vae_zen5.sh [vae_safetensors]
-# Ce qui se passe:
-#   1. rsync du sous-ensemble de sources (structure src/... tools/... préservée)
-#   2. conversion des poids VAE en f32 sur la cible (ou rsync d'un dossier déjà converti)
-#   3. build -march=native (Active AVX-512 sur Zen 5)
-#   4. test du décodeur contre le golden (rsync des .bin si présents en local)
+#   HOST=demo@192.168.68.67 PORT=61189 KEY=~/.ssh/vps_demo ./run_vae_zen5.sh
+# Prérequis cible: docker + image flux2-build (Dockerfile: ubuntu:24.04 + build-essential cmake).
+# Le workspace /opt/demo doit contenir src/, tools/ (golden), tmp/flux2_vae_f32 (poids convertis).
 set -euo pipefail
-HOST="${HOST:?HOST=user@hote}"; PORT="${PORT:-22}"; KEY="${KEY:-$HOME/.ssh/local4ai_ed25519}"
+HOST="${HOST:?HOST=user@hote}"; PORT="${PORT:-61189}"; KEY="${KEY:-$HOME/.ssh/vps_demo}"
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
-REMOTE_DIR="${REMOTE_DIR:-flux2_phase2}"
-SSH="ssh -i $KEY -p $PORT $HOST"
-R="rsync -az --relative -e ssh -i $KEY -p $PORT"
+WORK="${WORK:-/opt/demo}"
+SSH="ssh -i $KEY -p $PORT -o IdentitiesOnly=yes -o BatchMode=yes $HOST"
+R() { rsync -az --relative -e "ssh -i $KEY -p $PORT -o IdentitiesOnly=yes" "$@"; }
 
-echo "== 1. sync sources =="
-$SSH "mkdir -p $REMOTE_DIR"
+echo "== 1. sync sources + golden + poids =="
 cd "$REPO"
-$R src/common/flux2 src/test/flux2_vae_decode src/include/lodepng src/include/nlohmann \
-   tools/flux2_weights "$HOST:$REMOTE_DIR/"
-if ls tools/flux2_golden/flux2_golden/*.bin >/dev/null 2>&1; then
-  $R tools/flux2_golden/flux2_golden "$HOST:$REMOTE_DIR/"
-else
-  echo "!! pas de golden .bin locaux — lancer dump_golden.py sur la cible d'abord"
-fi
+$SSH "mkdir -p $WORK"
+R src/common/flux2 src/test/flux2_vae_decode src/include/lodepng src/include/nlohmann \
+  src/server/png_encode.hpp tools/flux2_weights tools/flux2_golden/flux2_golden "$HOST:$WORK/"
+R /tmp/flux2_vae_f32 "$HOST:$WORK/"   # conversion faite en local (convert_weights.py) sinon:
+# python3 tools/flux2_weights/convert_weights.py --safetensors <vae.safetensors> \
+#   --prefix decoder. --prefix post_quant_conv. --prefix bn. --dtype f32 --out /tmp/flux2_vae_f32
 
-echo "== 2. conversion poids VAE (f32) =="
-VAE_SRC="${1:-$HOME/.cache/huggingface/hub/models--black-forest-labs--FLUX.2-klein-4B/snapshots/*/vae/diffusion_pytorch_model.safetensors}"
-$SSH "cd $REMOTE_DIR && python3 tools/flux2_weights/convert_weights.py --safetensors $VAE_SRC \
-  --prefix decoder. --prefix post_quant_conv. --prefix bn. --dtype f32 --out flux2_vae_f32"
-
-echo "== 3. build -march=native (AVX-512 sur Zen 5) =="
-$SSH "cd $REMOTE_DIR && cmake -S src/test/flux2_vae_decode -B build-vae -DCMAKE_BUILD_TYPE=Release >/dev/null && cmake --build build-vae -j 2>&1 | tail -2"
-
-echo "== 4. test vs golden =="
-$SSH "cd $REMOTE_DIR && ./build-vae/test_flux2_vae_decode --weights flux2_vae_f32 --golden tools/flux2_golden/flux2_golden"
+echo "== 2. build -march=native (AVX-512) + test vs golden, en conteneur =="
+$SSH "docker run --rm -v $WORK:/work flux2-build bash -c \
+  'cd /work && cmake -S src/test/flux2_vae_decode -B build-vae -DCMAKE_BUILD_TYPE=Release >/dev/null && \
+   cmake --build build-vae -j 2>&1 | grep -E \"error|Built target\" && \
+   ./build-vae/test_flux2_vae_decode --weights tmp/flux2_vae_f32 --golden tools/flux2_golden/flux2_golden'"

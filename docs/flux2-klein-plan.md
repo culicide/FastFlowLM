@@ -193,3 +193,19 @@ flm serve --model flux2-klein:4b
 curl -s localhost:10000/v1/images/generations -H 'Content-Type: application/json' \
   -d '{"model":"flux2-klein:4b","prompt":"a red fox in snow","size":"512x512","n":1,"response_format":"b64_json"}'
 ```
+
+## Métriques d'exécution — Zen 5 (ai-serv-003, Ryzen AI MAX+ 395, 32 t, 122 Go)
+
+Mesures 2026-12-28, décodeur VAE fp32 (`test_flux2_vae_decode`, build gcc 13 `-march=native`,
+conteneur ubuntu:24.04, workspace `/opt/demo`), golden seed=42 :
+
+| Métrique | Mac ARM portable | Zen 5 AVX-512 |
+|---|---|---|
+| Décodage 512×512 | 149 s | **7,7 s** |
+| PSNR vs `image_pt.bin` | 137,4 dB | 133,7 dB |
+| Pixels ≠ vs `ref_512.png` | 19/262144 (±1/255) | 39/262144 (±1/255) |
+| Chargement poids | 0,07 s | 0,04 s |
+
+Écart vs golden : au niveau arrondi fp32 (max|d| < 1e-4, aucun pixel hors de ±1/255).
+Les 200–300 ms visés demanderont le chemin bf16 (`_mm512_dpbf16_ps`, ISA présente :
+`avx512_bf16` + `avx512_vnni`) et un GEMM à blocage registres — Phase 5.
