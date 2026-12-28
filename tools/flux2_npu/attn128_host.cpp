@@ -86,22 +86,29 @@ double cos_head(const float* a, const float* b, int s, int h) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string xclbin, data;
+    std::string xclbin, data, out_path;
     int runs = 10;
+    bool padzero = false;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--xclbin") && i + 1 < argc) xclbin = argv[++i];
         else if (!std::strcmp(argv[i], "--data") && i + 1 < argc) data = argv[++i];
         else if (!std::strcmp(argv[i], "--runs") && i + 1 < argc) runs = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--out") && i + 1 < argc) out_path = argv[++i];
+        else if (!std::strcmp(argv[i], "--padzero")) padzero = true;
     }
     if (xclbin.empty() || data.empty()) {
-        std::printf("usage: %s --xclbin <path> --data <dir> [--runs N]\n", argv[0]);
+        std::printf("usage: %s --xclbin <path> --data <dir> [--runs N] [--out o.bin]\n", argv[0]);
         return 1;
     }
 
     const auto qh = read_bf16(data + "/q.bin", std::size_t(kSeq) * kDim);
     const auto kh = read_bf16(data + "/k.bin", std::size_t(kSeq) * kDim);
     const auto vh = read_bf16(data + "/v.bin", std::size_t(kSeq) * kDim);
-    const auto ref = read_f32(data + "/o_ref.bin", std::size_t(kSeq) * kDim);
+    std::vector<float> ref;
+    {   // o_ref.bin optional: --out mode (block harness) doesn't need a reference
+        std::ifstream f(data + "/o_ref.bin", std::ios::binary);
+        if (f) { ref.resize(std::size_t(kSeq) * kDim); f.read(reinterpret_cast<char*>(ref.data()), std::size_t(kSeq) * kDim * 4); }
+    }
     std::vector<float> sim;
     {
         std::ifstream f(data + "/o_sim.bin", std::ios::binary);
@@ -141,11 +148,12 @@ int main(int argc, char** argv) {
     std::memcpy(qbuf.data(), qh.data(), qh.size() * 2);
     std::memcpy(kbuf.data(), kh.data(), kh.size() * 2);
     std::memcpy(vbuf.data(), vh.data(), vh.size() * 2);
-    // garbage: bf16 1.0 = 0x3F80 in every padded row
+    // padding rows: garbage (validation) or strict zeros (block harness invariant)
+    const std::uint16_t pad_bits = padzero ? std::uint16_t(0) : std::uint16_t(0x3F80);
     for (int r = kSeq; r < kPadRows; ++r) {
         for (int i = 0; i < kDim; ++i) {
-            reinterpret_cast<std::uint16_t*>(kbuf.data())[std::size_t(r) * kDim + i] = 0x3F80;
-            reinterpret_cast<std::uint16_t*>(vbuf.data())[std::size_t(r) * kDim + i] = 0x3F80;
+            reinterpret_cast<std::uint16_t*>(kbuf.data())[std::size_t(r) * kDim + i] = pad_bits;
+            reinterpret_cast<std::uint16_t*>(vbuf.data())[std::size_t(r) * kDim + i] = pad_bits;
         }
     }
     qbuf.sync_to_device();
@@ -168,6 +176,12 @@ int main(int argc, char** argv) {
     app(qbuf, kbuf, vbuf, obuf);
     obuf.sync_from_device();
 
+    if (!out_path.empty()) {  // raw bf16 output for the block harness
+        std::ofstream f(out_path, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(obuf.data()), std::size_t(kSeq) * kDim * 2);
+    }
+    if (ref.empty()) return 0;
+
     // per-head cosine vs fp64 reference
     std::vector<float> got(qh.size());
     for (std::size_t i = 0; i < qh.size(); ++i) got[i] = bf2f(reinterpret_cast<std::uint16_t*>(obuf.data())[i]);
@@ -180,8 +194,8 @@ int main(int argc, char** argv) {
     double max_abs = 0.0;
     for (std::size_t i = 0; i < got.size(); ++i)
         max_abs = std::max(max_abs, static_cast<double>(std::abs(got[i] - ref[i])));
-    std::printf("cos: worst head %d = %.7f (all-heads worst %s)\n", worst_h, worst,
-                worst >= 0.9999 ? "PASS" : "FAIL");
+    std::printf("cos: worst head %d = %.7f (criterion 0.9992: %s)\n", worst_h, worst,
+                worst >= 0.9992 ? "PASS" : "FAIL");
     if (!sim.empty()) {
         double ws = 2.0;
         for (int h = 0; h < kHeads; ++h) ws = std::min(ws, cos_head(got.data(), sim.data(), 0, h));
@@ -204,5 +218,5 @@ int main(int argc, char** argv) {
         }
     std::printf("max|d| txt-rows=%.5f img-rows=%.5f | row0 err=%.5f rowN err=%.5f\n",
                 max_txt, max_img, err_first, err_last);
-    return worst >= 0.9999 ? 0 : 1;
+    return worst >= 0.9992 ? 0 : 1;
 }

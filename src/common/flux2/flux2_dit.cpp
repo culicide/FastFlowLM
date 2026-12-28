@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
@@ -297,13 +298,15 @@ void DitModel::load(const std::string& dir) {
     mf >> man;
     if (const char* e = std::getenv("FLM_FLUX2_BFP16"); e && *e == '1') g_bfp16 = 1;
     if (const char* e = std::getenv("FLM_FLUX2_BFP16_KEEP_IO"); e && *e == '1') g_bfp16_keep_io = 1;
-    if (man["dtype"].get<std::string>() != "bf16")
-        throw std::runtime_error("flux2_dit: manifest dtype must be bf16");
+    const std::string dt = man["dtype"].get<std::string>();
+    if (dt != "bf16" && dt != "bfp16")  // bfp16 = values pre-rounded to the grid, stored as bf16 bits
+        throw std::runtime_error("flux2_dit: manifest dtype must be bf16 or bfp16");
     std::ifstream wf(dir + "/weights.bin", std::ios::binary);
     if (!wf) throw std::runtime_error("flux2_dit: no weights.bin in " + dir);
     for (auto& [name, info] : man["tensors"].items()) {
         const auto off = info["offset"].get<std::int64_t>();
         std::int64_t numel = 1;
+        bool matrix = info["shape"].size() >= 2;  // 1-D norm gains stay bf16
         for (auto s : info["shape"]) numel *= s.get<std::int64_t>();
         std::vector<std::uint16_t> raw(numel);
         wf.seekg(off * 2);
@@ -311,7 +314,7 @@ void DitModel::load(const std::string& dir) {
         auto& dst = w_[name];
         dst.resize(numel);
         for (std::int64_t i = 0; i < numel; ++i) dst[i] = bf16_bits_to_f32(raw[i]);
-        if (g_bfp16 && !bfp16_kept(name)) bfp16_quant(dst.data(), dst.size());
+        if (g_bfp16 && matrix && !bfp16_kept(name)) bfp16_quant(dst.data(), dst.size());
     }
     loaded_ = true;
 }
@@ -444,6 +447,7 @@ void DitModel::step(const std::uint16_t* latents, const std::uint16_t* prompt_em
     for (int blk = 0; blk < D::kSingleBlocks; ++blk) {
         const std::string p = "single_transformer_blocks." + std::to_string(blk) + ".";
         const float* ms = mod_single.data();  // (shift, scale, gate)
+        if (blk == 0) dump_dbg(debug_dir, "06a_x_in", x);
         a = x; layer_norm_rows(a.data(), D::kSeqLen, D::kDim, D::kEps);
         modulate(a.data(), D::kSeqLen, D::kDim, ms + D::kDim, ms);
         linear_f(b, D::kSeqLen, 3 * D::kDim + 2 * D::kMlpInner, D::kDim, a.data(),
@@ -460,8 +464,37 @@ void DitModel::step(const std::uint16_t* latents, const std::uint16_t* prompt_em
         rmsnorm_heads(k.data(), D::kSeqLen * D::kHeads, W(w, p + "attn.norm_k.weight"), D::kEps);
         rope_apply(q.data(), D::kSeqLen, cos_t.data(), sin_t.data());
         rope_apply(k.data(), D::kSeqLen, cos_t.data(), sin_t.data());
+        if (blk == 0) {
+            dump_dbg(debug_dir, "06c_q_s0", q);
+            dump_dbg(debug_dir, "06d_k_s0", k);
+            dump_dbg(debug_dir, "06e_v_s0", v);
+        }
         std::vector<float> attn_out(D::kSeqLen * D::kDim);
-        joint_attention(attn_out.data(), q.data(), k.data(), v.data(), D::kSeqLen);
+        const char* npu_dir = (blk == 0) ? std::getenv("FLM_FLUX2_NPU_ATTN") : nullptr;
+        const char* npu_tool = std::getenv("FLM_FLUX2_NPU_TOOL");
+        const char* npu_xcl = std::getenv("FLM_FLUX2_NPU_XCLBIN");
+        if (npu_dir && *npu_dir && npu_tool && npu_xcl) {
+            // attention on the NPU xclbin via the attn128_host tool (WP3.3 block harness)
+            const std::string d = npu_dir;
+            auto wr = [&](const char* nm, const std::vector<float>& t) {
+                std::vector<std::uint16_t> h(t.size());
+                f32_to_bf16(t.data(), h.data(), t.size());
+                std::ofstream f(d + nm, std::ios::binary);
+                if (!f) throw std::runtime_error("flux2_dit: cannot write " + d + nm);
+                f.write(reinterpret_cast<const char*>(h.data()), h.size() * 2);
+            };
+            wr("q.bin", q); wr("k.bin", k); wr("v.bin", v);
+            const std::string cmd = std::string(npu_tool) + " --xclbin " + npu_xcl + " --data " + d + " --out " + d + "o.bin --runs 1 --padzero";
+            const int rc = std::system(cmd.c_str());
+            if (rc != 0) throw std::runtime_error("flux2_dit: NPU attention failed rc=" + std::to_string(rc));
+            std::vector<std::uint16_t> h(std::size_t(D::kSeqLen) * D::kDim);
+            std::ifstream f(d + "o.bin", std::ios::binary);
+            if (!f.read(reinterpret_cast<char*>(h.data()), h.size() * 2))
+                throw std::runtime_error("flux2_dit: o.bin short read");
+            bf16_to_f32(h.data(), attn_out.data(), h.size());
+        } else {
+            joint_attention(attn_out.data(), q.data(), k.data(), v.data(), D::kSeqLen);
+        }
         // mlp half: [1536, 18432] -> SwiGLU -> [1536, 9216]
         std::vector<float> mlp_in(static_cast<std::size_t>(D::kSeqLen) * 2 * D::kMlpInner);
         for (int s = 0; s < D::kSeqLen; ++s) {
@@ -481,6 +514,7 @@ void DitModel::step(const std::uint16_t* latents, const std::uint16_t* prompt_em
         linear_f(d, D::kSeqLen, D::kDim, D::kDim + D::kMlpInner, cat.data(), W(w, p + "attn.to_out.weight"));
         add_gated(x.data(), D::kSeqLen, D::kDim, ms + 2 * D::kDim, d.data());  // gate
         if (blk == 0) dump_dbg(debug_dir, "06_x_s0", x);
+        if (blk == 0) dump_dbg(debug_dir, "06b_x_out", x);
     }
 
     // ---- 7. drop txt tokens, norm_out (AdaLayerNormContinuous), proj_out
