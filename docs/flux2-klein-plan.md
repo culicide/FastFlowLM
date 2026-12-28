@@ -209,3 +209,24 @@ conteneur ubuntu:24.04, workspace `/opt/demo`), golden seed=42 :
 Écart vs golden : au niveau arrondi fp32 (max|d| < 1e-4, aucun pixel hors de ±1/255).
 Les 200–300 ms visés demanderont le chemin bf16 (`_mm512_dpbf16_ps`, ISA présente :
 `avx512_bf16` + `avx512_vnni`) et un GEMM à blocage registres — Phase 5.
+
+### DiT bf16 — Zen 5 (2026-12-28)
+
+`test_flux2_dit_step` (conteneur, gcc 13 `-march=native`, GEMM f32 naïf, 32 threads),
+golden seed=42, chargement poids 4,1 s :
+
+| Pas | temps | cos vs `dit_out_stepN` | mean\|d\| |
+|---|---|---|---|
+| 1 | 142 s | 0,99991 | 9,3e-3 |
+| 2 | 142 s | 0,99944 | 2,0e-2 |
+| 3 | 143 s | 0,99928 | 2,7e-2 |
+| 4 | 143 s | 0,99793 | 4,3e-2 |
+
+`latents_step4`/`latents_post_bn` : cos 0,998. Décodé par le VAE C++ validé :
+PSNR 40,6 dB vs `image_pt` (mean 1,2/255 par pixel, max 65/255), image visuellement
+identique au `ref_512.png` golden. L'écart est du bruit d'accumulation bf16
+(GEMM C++ vs torch), pas un bug : tous les dumps intermédiaires (temb, modulations,
+embedders, RoPE, blocs 0) collent au niveau bf16 (cos ≥ 0,99998).
+Le SDPA torch CPU upcast tout en fp32 : ne pas arrondir scores/probs en bf16.
+Total image complète ≈ 9,7 min en fp32 naïf ; le chemin bf16 `dpbf16` (Phase 5)
+doit diviser par ~4.
