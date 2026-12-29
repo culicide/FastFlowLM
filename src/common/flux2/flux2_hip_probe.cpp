@@ -151,6 +151,9 @@ void refresh_backends() {
     g_attn.store(resolve(attn_backend_env(), "attention"));
     g_vae.store(resolve(vae_backend_env(), "vae"));
     g_seeded.store(true);
+    std::fprintf(stderr, "[flux2] backends: attn=%s vae=%s\n",
+                 g_attn.load() == Backend::Hip ? "hip" : "cpu",
+                 g_vae.load() == Backend::Hip ? "hip" : "cpu");
 }
 
 // Hot-path readers: plain loads once generate() has refreshed; the seed branch

@@ -21,8 +21,11 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -249,7 +252,19 @@ void joint_attention(float* out, const float* q, const float* k, const float* v,
     // Phase 7: iGPU attention when the probe says the GPU is free (auto) or
     // when forced; any HIP failure latches back to CPU for this generate().
     if (hip::attn_now() == hip::Backend::Hip) {
-        if (attn_hip_joint(out, q, k, v, S, D::kHeads, D::kHeadDim, scale)) return;
+        static std::atomic<double> g_hip_attn_s{0.0};
+        static std::atomic<int> g_hip_attn_n{0};
+        const bool tm = std::getenv("FLM_FLUX2_HIP_TIMING") != nullptr;
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool ok = attn_hip_joint(out, q, k, v, S, D::kHeads, D::kHeadDim, scale);
+        if (tm && ok) {
+            g_hip_attn_s += std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - t0).count();
+            g_hip_attn_n.fetch_add(1);
+            std::fprintf(stderr, "[flux2] hip attention: %.3f s\n",
+                         g_hip_attn_s.exchange(0.0));
+        }
+        if (ok) return;
         hip::demote_attn_to_cpu();
     }
 #endif

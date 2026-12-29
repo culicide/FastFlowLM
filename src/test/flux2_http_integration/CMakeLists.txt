@@ -51,6 +51,34 @@ if(FLUX2_NPU)
         BUILD_RPATH "${FLUX2_XRT_ROOT}/usr/lib/x86_64-linux-gnu")
 endif()
 
+# iGPU HIP backend (Phase 7): -DFLUX2_HIP=ON (rocblas fp32/bf16, gfx1151).
+option(FLUX2_HIP "Enable iGPU HIP backend (rocblas) for flux2 attention and VAE" OFF)
+if(FLUX2_HIP)
+    set(FLUX2_HIP_ARCH "gfx1151" CACHE STRING "HIP offload arch")
+    find_program(FLM_HIP_CLANG clang++ HINTS /opt/rocm/lib/llvm/bin REQUIRED)
+    target_sources(test_flux2_http_server PRIVATE "${FLM_FLUX2_DIR}/flux2_hip_probe.cpp")
+    target_compile_definitions(test_flux2_http_server PRIVATE FLM_FLUX2_HIP=1 __HIP_PLATFORM_AMD__=1)
+    target_include_directories(test_flux2_http_server PRIVATE /opt/rocm/include)
+    set(_hip_objs "")
+    foreach(_hs flux2_attn_hip flux2_vae_hip)
+        set(_ho "${CMAKE_CURRENT_BINARY_DIR}/hip_objs/${_hs}.o")
+        add_custom_command(OUTPUT "${_ho}"
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/hip_objs"
+            COMMAND ${FLM_HIP_CLANG} --rocm-path=/opt/rocm "--offload-arch=${FLUX2_HIP_ARCH}"
+                    --offload-host-device -O3 -ffp-contract=off -fPIC -std=c++20
+                    -I"${FLM_FLUX2_DIR}" -I/opt/rocm/include
+                    -x hip -c "${FLM_FLUX2_DIR}/${_hs}.hip" -o "${_ho}"
+            DEPENDS "${FLM_FLUX2_DIR}/${_hs}.hip")
+        list(APPEND _hip_objs "${_ho}")
+    endforeach()
+    add_custom_target(flux2_http_hip_objs DEPENDS ${_hip_objs})
+    add_dependencies(test_flux2_http_server flux2_http_hip_objs)
+    target_sources(test_flux2_http_server PRIVATE ${_hip_objs})
+    target_link_directories(test_flux2_http_server PRIVATE /opt/rocm/lib)
+    target_link_libraries(test_flux2_http_server PRIVATE amdhip64 rocblas)
+    set_target_properties(test_flux2_http_server PROPERTIES BUILD_RPATH "/opt/rocm/lib")
+endif()
+
 option(FLM_HTTP_NATIVE "Build with -march=native (Zen 5: enables AVX-512)" ON)
 if(FLM_HTTP_NATIVE)
     target_compile_options(test_flux2_http_server PRIVATE -O3 -march=native -ffp-contract=off)
