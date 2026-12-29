@@ -55,7 +55,8 @@ def matmul(
     
     NUM_OF_DH:int,  CU_mode:int,
     SHIM_L_SEQ:int, SHIM_S_SEQ:int,
-    LOW_PRECISION:bool
+    LOW_PRECISION:bool,
+    FP32S:bool = False
  ):
  
 
@@ -106,7 +107,9 @@ def matmul(
 
     
     dtype_in = np.dtype[bfloat16]
-    dtype_s = np.dtype[bfloat16]
+    # FP32S keeps the Q@K^T scores in fp32, so the S tile changes element type;
+    # P (the softmax output feeding the P@V MMUL) stays bf16 in both paths.
+    dtype_s = np.dtype[np.float32] if FP32S else np.dtype[bfloat16]
     dtype_out = np.dtype[bfloat16]
     
     dtype_acc = np.dtype[np.float32]
@@ -128,12 +131,15 @@ def matmul(
         CT_lq_ty = np.ndarray[ (CT_lq_internal_len,), dtype_in ]
         CT_lk_lv_ty = np.ndarray[ (CT_lk_lv_internal_len,), dtype_in ]
         CT_S_pij_ty = np.ndarray[ (CT_S_pij_len,), dtype_s ]
+        CT_P_bf16_ty = np.ndarray[ (CT_S_pij_len,), np.dtype[bfloat16] ]
         CT_O_ty = np.ndarray[ (CT_O_len,), dtype_acc ]
         
         rtp_config_ty = np.ndarray[(32,), np.dtype[np.int32]]
         ping_pong_ty = np.ndarray[(32,), np.dtype[np.int32]]
 
-        if LOW_PRECISION == False:
+        if FP32S:
+            link_o_name = f"attention_{LQ_per_CT}_{LK_per_CT}_{lq_internal}_{lk_lv_internal}_mm_{r}_{s}_{t}_DH_{DH}_FP32S.o"
+        elif LOW_PRECISION == False:
             link_o_name = f"attention_{LQ_per_CT}_{LK_per_CT}_{lq_internal}_{lk_lv_internal}_mm_{r}_{s}_{t}_DH_{DH}.o"
         else:
             link_o_name = f"attention_{LQ_per_CT}_{LK_per_CT}_{lq_internal}_{lk_lv_internal}_mm_{r}_{s}_{t}_DH_{DH}_LOW_PRECISION.o"
@@ -142,14 +148,25 @@ def matmul(
         zero_int_array_func = external_func("zero_int32_array", inputs=[
             ping_pong_ty, np.int32
         ])
-        attention_bf16_func = external_func("attention_bf16",inputs=[
-            CT_lq_ty, 
-            CT_lk_lv_ty,CT_lk_lv_ty,
-            CT_S_pij_ty,
-            CT_O_ty,
-            rtp_config_ty,
-            ping_pong_ty
-        ])
+        if FP32S:
+            attention_bf16_func = external_func("attention_bf16_fp32s",inputs=[
+                CT_lq_ty, 
+                CT_lk_lv_ty,CT_lk_lv_ty,
+                CT_S_pij_ty,
+                CT_P_bf16_ty,
+                CT_O_ty,
+                rtp_config_ty,
+                ping_pong_ty
+            ])
+        else:
+            attention_bf16_func = external_func("attention_bf16",inputs=[
+                CT_lq_ty, 
+                CT_lk_lv_ty,CT_lk_lv_ty,
+                CT_S_pij_ty,
+                CT_O_ty,
+                rtp_config_ty,
+                ping_pong_ty
+            ])
         
 
 
@@ -177,10 +194,12 @@ def matmul(
                     CT_lq_ty=CT_lq_ty,
                     CT_lk_lv_ty=CT_lk_lv_ty,
                     CT_S_pij_ty=CT_S_pij_ty,
+                    CT_P_bf16_ty=CT_P_bf16_ty,
                     CT_O_ty=CT_O_ty,
                     rtp_config_ty=rtp_config_ty,
                     ping_pong_ty=ping_pong_ty,
                     link_o_name=link_o_name,
+                    fp32s=FP32S,
                     zero_int_array_func=zero_int_array_func,
                     attention_bf16_func=attention_bf16_func
                 )
@@ -351,6 +370,7 @@ if __name__ == "__main__":
     parser.add_argument("CU_mode", type=int)
     parser.add_argument("LOW_PRECISION", type=int)
     parser.add_argument("RUNTIME_SEQUNENCE_START_FROM_L_DIMENSION", type=int)
+    parser.add_argument("FP32S", type=int, nargs="?", default=0)
     
     args = parser.parse_args()
 
@@ -370,7 +390,8 @@ if __name__ == "__main__":
             CU_mode=args.CU_mode,
             SHIM_L_SEQ=args.SHIM_L_SEQ,
             SHIM_S_SEQ=args.SHIM_S_SEQ,
-            LOW_PRECISION=  True if args.LOW_PRECISION == 1 else False
+            LOW_PRECISION=  True if args.LOW_PRECISION == 1 else False,
+            FP32S= True if args.FP32S == 1 else False
         )
         res = ctx.module.operation.verify()
         if res == True:

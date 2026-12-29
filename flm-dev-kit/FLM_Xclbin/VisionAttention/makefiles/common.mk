@@ -26,4 +26,8 @@ WARNING_FLAGS = -Wno-parentheses -Wno-attributes -Wno-macro-redefined
 CHESSCCWRAP2_FLAGS = aie2 $(AIETOOLS_CHECK)-I ${AIETOOLS_DIR}/include
 CHESSCCWRAP2P_FLAGS = aie2p $(AIETOOLS_CHECK)-I ${AIETOOLS_DIR}/include  -DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16
 PEANOWRAP2_FLAGS = -O2 -v -std=c++20 --target=aie2-none-unknown-elf ${WARNING_FLAGS} -DNDEBUG -I ${AIEOPT_DIR}/include 
-PEANOWRAP2P_FLAGS = -O2 -v -std=c++20 --target=aie2p-none-unknown-elf ${WARNING_FLAGS} -DNDEBUG -I ${AIEOPT_DIR}/include  -DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16
+# ATTN_EXP2_MCORR: corrects the two systematic errors of aie::exp2<bfloat16>
+# (bf16 log2e constant 0.18% low + linear interpolation up to 6% high mid-mantissa,
+# see attention_common.h). Without it the softmax scores carry ~1e-3 relative
+# error and per-head cosine vs fp64 tops out at ~0.9993 instead of >=0.9999.
+PEANOWRAP2P_FLAGS = -O2 -v -std=c++20 --target=aie2p-none-unknown-elf ${WARNING_FLAGS} -DNDEBUG -I ${AIEOPT_DIR}/include  -DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16 -DATTN_EXP2_MCORR

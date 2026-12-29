@@ -34,6 +34,7 @@ NUM_OF_COLUMNS=8
 NUM_OF_CT_PER_COLUMN=4
 CU_MODE=2
 LOW_PRECISION := 1  # 1: low precision, 0: normal precision
+ATTN_FP32S ?= 0     # 1: keep Q@K^T scores in fp32 (FP32S kernel variants)
 RUNTIME_SEQUNENCE_START_FROM_L_DIMENSION := 1  # 1: start from L dimension, 0: start from DH dimension
 
 MODEL_TYPE ?=
@@ -199,8 +200,50 @@ ifneq ($(MODEL_TYPE),)
     NUM_OF_COLUMNS=8
     NUM_OF_CT_PER_COLUMN=4
     LOW_PRECISION=1
+  else ifeq ($(MODEL_TYPE),FLUX2_KLEIN-VISION-ATTENTION)
+    # flux2-klein DiT: 24 heads x head_dim 128, joint seq 1536 (512 txt + 1024 img),
+    # non-causal. 1536/32 = 48 Q tiles (no remainder), KV 1536/256 = 6 passes.
+    # LK 256 (not 512): at DH 128 the per-tile S buffer is LQ_internal*LK*2B;
+    # 32*512*2 = 32KB pushes the tile over its 64KB local memory (S+O+q+kv+stack).
+    # lk_lv_internal=16: at DH 128 the KV ping/pong is 2*16*128*2B = 8KB per core.
+    r=8
+    s=8
+    t=8
+    DH=128
+    LQ_PER_CT=32
+    LK_PER_CT=256
+    LQ_internal=32
+    lk_lv_internal=16
+    NUM_HEAD=24
+    SHIM_L_SEQ=4096
+    SHIM_S_SEQ=4096
+    CU_MODE=2
+    NUM_OF_COLUMNS=8
+    NUM_OF_CT_PER_COLUMN=4
+    LOW_PRECISION=1
+  else ifeq ($(MODEL_TYPE),FLUX2_KLEIN-VISION-ATTENTION-FP32S)
+    # flux2-klein DiT attention with fp32 scores. Same geometry as
+    # FLUX2_KLEIN-VISION-ATTENTION except LK: the S tile is fp32, so LK is halved
+    # to 128 to keep LQ_internal*LK*4 at the 16 KB the bf16 flow spent on 32*256*2.
+    # 1536/128 = 12 KV passes per Q tile instead of 6.
+    r=8
+    s=8
+    t=8
+    DH=128
+    LQ_PER_CT=32
+    LK_PER_CT=128
+    LQ_internal=32
+    lk_lv_internal=16
+    NUM_HEAD=24
+    SHIM_L_SEQ=4096
+    SHIM_S_SEQ=4096
+    CU_MODE=2
+    NUM_OF_COLUMNS=8
+    NUM_OF_CT_PER_COLUMN=4
+    LOW_PRECISION=1
+    ATTN_FP32S=1
   else
-    $(error Unknown MODEL_TYPE '$(MODEL_TYPE)'. Valid models: QWEN_2_5-VISION-ATTENTION, QWEN3_4B-VISION-ATTENTION, QWEN3_5_0_8B-VISION-ATTENTION, QWEN3_5_2B-VISION-ATTENTION, QWEN3_5_4B-VISION-ATTENTION, QWEN3_5_9B-VISION-ATTENTION, QWEN3_6_35B-VISION-ATTENTION, GEMMA3_4B-VISION-ATTENTION, GEMMA4_E2B-VISION-ATTENTION, GEMMA4_E4B-VISION-ATTENTION, MUSE_GLIMMER-VISION-ATTENTION)
+    $(error Unknown MODEL_TYPE '$(MODEL_TYPE)'. Valid models: QWEN_2_5-VISION-ATTENTION, QWEN3_4B-VISION-ATTENTION, QWEN3_5_0_8B-VISION-ATTENTION, QWEN3_5_2B-VISION-ATTENTION, QWEN3_5_4B-VISION-ATTENTION, QWEN3_5_9B-VISION-ATTENTION, QWEN3_6_35B-VISION-ATTENTION, GEMMA3_4B-VISION-ATTENTION, GEMMA4_E2B-VISION-ATTENTION, GEMMA4_E4B-VISION-ATTENTION, MUSE_GLIMMER-VISION-ATTENTION, FLUX2_KLEIN-VISION-ATTENTION, FLUX2_KLEIN-VISION-ATTENTION-FP32S)
   endif
 endif
 
@@ -227,6 +270,7 @@ IRON_ARGS += ${NUM_OF_CT_PER_COLUMN}
 IRON_ARGS += ${CU_MODE}
 IRON_ARGS += ${LOW_PRECISION}
 IRON_ARGS += ${RUNTIME_SEQUNENCE_START_FROM_L_DIMENSION}
+IRON_ARGS += ${ATTN_FP32S}
 
 # Kernel makefile
 include ../makefiles/kernel.mk

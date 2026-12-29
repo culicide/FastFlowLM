@@ -395,4 +395,165 @@ void core_attention_flow_no_q_repeat(
         _lock_release(o_con_lock, 1);
     }
 }
+
+// ---------------------------------------------------------------------------
+// FP32 score path (FP32S). Same online softmax as core_attention_flow_no_q_repeat,
+// but S stays fp32 from the Q@K^T MMUL store through max/exp2/sum and the O
+// rescaling; only P is converted to bf16, into its own buffer, right before the
+// P@V MMUL (which is a bf16 MMUL). See the FP32S helpers in attention_common.h.
+//
+// Because S is fp32, LK must be halved to keep the tile inside its local memory:
+// LQ_internal*LK*4 == the bf16 LQ_internal*(2*LK)*2 footprint.
+// ---------------------------------------------------------------------------
+template <
+    unsigned LQ_internal,
+    unsigned LK_V_internal,
+    unsigned DH,
+    unsigned LQ,
+    unsigned LK,
+    unsigned r,
+    unsigned s,
+    unsigned t>
+void core_attention_flow_no_q_repeat_fp32s(
+
+    bfloat16 *q_buffer,        // size of LQ_internal * DH
+    bfloat16 *k_v_buffer_ping, // size of LK_V_internal * DH
+    bfloat16 *k_v_buffer_pong, // size of LK_V_internal * DH
+    float *S_pij_buffer,       // size of LQ_internal * LK, fp32
+    bfloat16 *P_bf16_buffer,   // size of LQ_internal * LK, bf16
+    float *O_buffer,           // size of LQ * DH
+    int32_t *rtp_buffer,
+    int32_t *ping_pong_buffer
+
+)
+{
+    static_assert(LQ % LQ_internal == 0);
+    static_assert(LQ / LQ_internal == 1); // no q repeat
+    static_assert(LQ == LQ_internal);      // this implementation
+
+    int32_t S_SEQ = *rtp_buffer;                 // shimtile S_SEQ
+    int32_t L_SEQ_PER_CT = *(rtp_buffer + 1);    // shimtile L_SEQ
+
+    float *attention_scalar_ptr = (float *)(rtp_buffer + 2);
+    float attention_scale_fp32 = *attention_scalar_ptr;
+    bfloat16 attention_scale = (bfloat16)attention_scale_fp32;
+
+    int32_t *k_ping_pong_flag_ptr = ping_pong_buffer;
+
+    // whole softmax state is fp32 here (the bf16 flow keeps m_i/exp_old in bf16)
+    alignas(aie::vector_decl_align) float m_i[LQ_internal];
+    alignas(aie::vector_decl_align) float m_i_new[LQ_internal];
+    alignas(aie::vector_decl_align) float exp_old_vec[LQ_internal];
+
+    alignas(aie::vector_decl_align) float l_i[LQ_internal];
+
+    constexpr int vec_size = min(32, (int)LQ_internal);
+
+    for (int i = 0; i < L_SEQ_PER_CT; i += LQ)
+    {
+        static_assert(LQ_internal % vec_size == 0);
+        aie::vector<float, vec_size> neg_inf_vec = aie::broadcast<float, vec_size>(NEG_INF_FP32);
+        for (int l = 0; l < LQ_internal; l += vec_size)
+        {
+            aie::store_v(m_i + l, neg_inf_vec);
+            aie::store_v(l_i + l, aie::zeros<float, vec_size>());
+        }
+
+        _lock_acquire(lq_internal_con_lock, 1);
+
+        event0();
+        mul_scalar<LQ_internal, DH>(
+            q_buffer,
+            attention_scale);
+        event1();
+
+        int S_seq_ceil_div_LK = ceil_div_int(S_SEQ, LK);
+        int S_seq_mod_LK = S_SEQ % LK;
+
+        _lock_acquire(o_prod_lock, 1); // NOTE: order matter
+        zero_vectorized_512<float, LQ_internal, DH>(O_buffer);
+
+        for (int j = 0; j < S_seq_ceil_div_LK * LK; j += LK)
+        {
+            event0();
+            // T_out = float: the MMUL accumulator is stored without rounding to bf16
+            matmul_q_k_transpose_mmul_modify_buffer<bfloat16, float,
+                                                    LQ_internal, DH, LK, r, s, t, LK_V_internal>(
+                q_buffer,
+                k_v_buffer_ping,
+                k_v_buffer_pong,
+                S_pij_buffer,
+                k_ping_pong_flag_ptr,
+                lk_lv_internal_prod_lock,
+                lk_lv_internal_con_lock);
+            event1();
+
+            if (S_seq_mod_LK > 0 && j + LK >= S_SEQ) {
+                // last block with padding
+                apply_padding_mask_f32<LQ_internal, LK, r, t>(
+                    S_pij_buffer,
+                    S_seq_mod_LK);
+            }
+
+            event0();
+            find_m_new_using_gt_and_reduce_max_f32<LQ_internal, LK, r, t>(
+                S_pij_buffer,
+                m_i,
+                m_i_new);
+            event1();
+            event0();
+            calculate_exp_difference_f32<LQ_internal>(
+                m_i,
+                m_i_new,
+                exp_old_vec);
+            event1();
+
+            // l_i = l_i * exp_old
+            event0();
+            vec_dot_f32_intrinsic<LQ_internal, min(32, (int)LQ_internal)>(l_i, exp_old_vec, l_i);
+
+            // l_i += sum_j P_ij (unnormalized), P written to its own bf16 buffer
+            calculate_Pij_unnormalize_and_sum_pij_f32<LQ_internal, LK, r, t, float>(
+                S_pij_buffer,
+                m_i_new,
+                P_bf16_buffer,
+                l_i);
+            event1();
+
+            static_assert(s == t);
+
+            // NOTE: order matters, same for l_i
+            event0();
+            calculate_Oij_mul_exp_old_f32<LQ_internal, DH, r, t, min(LQ_internal, 32)>(
+                O_buffer,
+                exp_old_vec);
+            event1();
+
+            event0();
+            static_assert(LK_V_internal % t == 0);
+            matmul_pij_vmmul_generic<bfloat16, float, LQ_internal, LK, DH, r, s, t, LK_V_internal / t>(
+                P_bf16_buffer,
+                k_v_buffer_ping,
+                k_v_buffer_pong,
+                O_buffer,
+                k_ping_pong_flag_ptr,
+                lk_lv_internal_prod_lock,
+                lk_lv_internal_con_lock);
+            event1();
+
+            // m_i = m_i_new for the next KV pass
+            for (int l = 0; l < LQ_internal; l++) {
+                m_i[l] = m_i_new[l];
+            }
+        }
+        _lock_release(lq_internal_prod_lock, 1); // release early for next iteration
+        event1();
+        O_normalize<LQ, DH, r, t>(
+            O_buffer,
+            l_i);
+        event1();
+
+        _lock_release(o_con_lock, 1);
+    }
+}
 #endif

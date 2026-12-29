@@ -52,13 +52,15 @@ def setup_CT_configure(
     CT_lq_ty:MemRefType,
     CT_lk_lv_ty:MemRefType,
     CT_S_pij_ty:MemRefType,
+    CT_P_bf16_ty:MemRefType,
     CT_O_ty:MemRefType,
     rtp_config_ty:MemRefType,
     ping_pong_ty:MemRefType,
     link_o_name:str,
     
     zero_int_array_func,
-    attention_bf16_func
+    attention_bf16_func,
+    fp32s:bool = False
     
 ):
     
@@ -73,6 +75,8 @@ def setup_CT_configure(
     ]
     
     CT_S_pij_buffer = buffer(cur_CT, CT_S_pij_ty, name=f"CT_S_pij_buffer_{row}_{col}")
+    # FP32S only: bf16 probabilities, written by the softmax and read by the P@V MMUL.
+    CT_P_bf16_buffer = buffer(cur_CT, CT_P_bf16_ty, name=f"CT_P_bf16_buffer_{row}_{col}")
     CT_O_buffer = buffer(cur_CT, CT_O_ty, name=f"CT_O_buffer_{row}_{col}")
     
     
@@ -103,6 +107,7 @@ def setup_CT_configure(
                 CT_lq_buffer,
                 CT_lk_lv_buffer[0],CT_lk_lv_buffer[1],
                 CT_S_pij_buffer,
+                *([CT_P_bf16_buffer] if fp32s else []),
                 CT_O_buffer,
                 rtp_config_buffer, ping_pong_buffer
             )
@@ -139,7 +144,9 @@ def setup_CT_configure(
             s3 = dma_start(DMAChannelDir.MM2S, 1, dest=block[8], chain=block[9])
         with block[8]:
             use_lock(CT_debug_s_buffer_con_lock, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(CT_S_pij_buffer, offset=0, len=CT_S_pij_len)
+            # dma_bd lengths are in bytes. The bf16 path historically dumps half of
+            # the tile; FP32S dumps the whole fp32 score tile (LQ*LK*4 bytes).
+            dma_bd(CT_S_pij_buffer, offset=0, len=CT_S_pij_len * (4 if fp32s else 1))
             use_lock(CT_debug_s_buffer_prod_lock, LockAction.Release, value=1)
             next_bd(block[8])
         with block[9]:
