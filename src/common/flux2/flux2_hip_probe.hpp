@@ -15,7 +15,7 @@
  */
 #pragma once
 
-namespace flux2::hip {
+namespace flm::flux2::hip {
 
 enum class Backend { Auto, Hip, Cpu };
 
@@ -50,4 +50,4 @@ void demote_attn_to_cpu();
 /// Same for the VAE.
 void demote_vae_to_cpu();
 
-}  // namespace flux2::hip
+}  // namespace flm::flux2::hip

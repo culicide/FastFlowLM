@@ -20,7 +20,7 @@
 #include <hip/hip_runtime_api.h>
 #endif
 
-namespace flux2::hip {
+namespace flm::flux2::hip {
 namespace {
 
 /// Read a one-line sysfs file into `out`; false on any failure.
@@ -168,4 +168,4 @@ Backend vae_now() {
 void demote_attn_to_cpu() { g_attn.store(Backend::Cpu); }
 void demote_vae_to_cpu() { g_vae.store(Backend::Cpu); }
 
-}  // namespace flux2::hip
+}  // namespace flm::flux2::hip
