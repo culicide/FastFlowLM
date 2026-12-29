@@ -7,7 +7,10 @@ description: "Comment j'ai forké FastFlowLM pour exploiter le NPU XDNA 2 : Mist
 
 # Mistral 5 Nano et génération d'images sur un seul AMD Strix Halo : comment j'ai forké FastFlowLM pour exploiter le NPU
 
-*Version anglaise : [English version]({{ '/blog/strix-halo-flux2-klein-en/' | relative_url }})*
+<div class="btn-row">
+  <a class="btn btn--primary" href="{{ '/blog/strix-halo-flux2-klein/' | relative_url }}">Français</a>
+  <a class="btn btn--ghost" href="{{ '/blog/strix-halo-flux2-klein-en/' | relative_url }}">English</a>
+</div>
 
 Avec ses 128 Go de mémoire unifiée (122 Go utilisables sous Linux), son GPU RDNA 3.5 et son NPU XDNA 2 de 50 TOPS, l'AMD Strix Halo (Ryzen AI Max+ 395) change la donne pour l'IA locale sous Ubuntu 26.04.
 
