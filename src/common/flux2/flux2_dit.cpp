@@ -15,6 +15,10 @@
 #include "flux2_npu_engine.hpp"
 #endif
 #include "flux2_attn_fast.hpp"
+#ifdef FLM_FLUX2_HIP
+#include "flux2_attn_hip.hpp"
+#include "flux2_hip_probe.hpp"
+#endif
 
 #include <algorithm>
 #include <bit>
@@ -241,6 +245,14 @@ void joint_attention(float* out, const float* q, const float* k, const float* v,
     if (g_npu_attn_kernel && flux2_npu_active() && flux2_npu_attention(out, q, k, v, S)) return;
 #endif
     const float scale = 1.0f / std::sqrt(static_cast<float>(D::kHeadDim));
+#ifdef FLM_FLUX2_HIP
+    // Phase 7: iGPU attention when the probe says the GPU is free (auto) or
+    // when forced; any HIP failure latches back to CPU for this generate().
+    if (hip::attn_now() == hip::Backend::Hip) {
+        if (attn_hip_joint(out, q, k, v, S, D::kHeads, D::kHeadDim, scale)) return;
+        hip::demote_attn_to_cpu();
+    }
+#endif
     if (attention_fast(out, q, k, v, S, D::kHeads, D::kHeadDim, scale)) return;
     std::vector<float> qh(static_cast<std::size_t>(S) * D::kHeadDim),
         kh(static_cast<std::size_t>(S) * D::kHeadDim),
