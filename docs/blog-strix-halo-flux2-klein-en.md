@@ -1,5 +1,5 @@
 ---
-layout: page
+layout: docs
 title: "Mistral 5 Nano and Image Generation on a Single AMD Strix Halo"
 permalink: /blog/strix-halo-flux2-klein-en/
 description: "How I forked FastFlowLM to unlock the XDNA 2 NPU: Mistral 5 Nano on the GPU and FLUX.2 [klein] on the NPU, in parallel, on 128 GB of unified memory."
