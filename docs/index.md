@@ -86,6 +86,25 @@ sections:
                 - "Embeddings"
                 - "MoE Support"
 
+  - type: cards
+    id: case-study
+    variant: alt
+    kicker: "Case study"
+    title: "Mistral 5 Nano + image generation on a single Strix Halo"
+    body: |
+      A community fork of FastFlowLM adds **FLUX.2 [klein] 4B** image generation
+      (`flm image` + `POST /v1/images/generations`) on the XDNA 2 NPU — coexisting
+      with a 95B MoE LLM on the GPU: 27.7 s per 512² image at 9.3 GB RSS, zero int8.
+    cards:
+      - label: "English"
+        title: "How I forked FastFlowLM to unlock the NPU"
+        href: "/blog/strix-halo-flux2-klein-en/"
+        body: "Six engineering phases, full benchmarks, and how it compares to vigenflow."
+      - label: "Français"
+        title: "Comment j'ai forké FastFlowLM pour exploiter le NPU"
+        href: "/blog/strix-halo-flux2-klein/"
+        body: "Les six étapes du portage, les mesures et la cohabitation sur 128 Go unifiés."
+
   - type: media
     variant: alt
     kicker: "Qwen3.6-MoE on NPU"
