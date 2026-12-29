@@ -17,8 +17,8 @@ sections:
         href: "https://github.com/ROCm/FastFlowLM/releases/latest/download/flm-setup.msi"
         style: primary
         external: true
-      - label: "GitHub"
-        href: "https://github.com/ROCm/FastFlowLM"
+      - label: "GitHub (fork)"
+        href: "https://github.com/culicide/FastFlowLM"
         style: ghost
         external: true
       - label: "Models"
@@ -104,6 +104,15 @@ sections:
         title: "Comment j'ai forké FastFlowLM pour exploiter le NPU"
         href: "/blog/strix-halo-flux2-klein/"
         body: "Les six étapes du portage, les mesures et la cohabitation sur 128 Go unifiés."
+    ctas:
+      - label: "Fork on GitHub"
+        href: "https://github.com/culicide/FastFlowLM"
+        style: primary
+        external: true
+      - label: "Upstream (ROCm/FastFlowLM)"
+        href: "https://github.com/ROCm/FastFlowLM"
+        style: ghost
+        external: true
 
   - type: media
     variant: alt
