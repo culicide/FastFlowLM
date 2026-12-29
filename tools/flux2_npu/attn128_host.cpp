@@ -38,7 +38,7 @@ constexpr int kSeq = 1536;   // 512 txt + 1024 img
 constexpr int kHeads = 24;
 constexpr int kDH = 128;
 constexpr int kDim = kHeads * kDH;  // 3072
-constexpr int kLQ = 32, kLK = 256, kLQi = 32, kLKi = 16;
+constexpr int kLQ = 32, kLQi = 32, kLKi = 16;
 constexpr int kCols = 8, kCTs = 4, kCU = 2;
 
 float bf2f(std::uint16_t b) {
@@ -89,17 +89,26 @@ int main(int argc, char** argv) {
     std::string xclbin, data, out_path;
     int runs = 10;
     bool padzero = false;
+    // KV tile width baked into the xclbin: 256 for the bf16-score kernel,
+    // 128 for the fp32-score one (FP32S). kSeq/kLK = number of KV passes.
+    int kLK = 256;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--xclbin") && i + 1 < argc) xclbin = argv[++i];
         else if (!std::strcmp(argv[i], "--data") && i + 1 < argc) data = argv[++i];
         else if (!std::strcmp(argv[i], "--runs") && i + 1 < argc) runs = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--out") && i + 1 < argc) out_path = argv[++i];
         else if (!std::strcmp(argv[i], "--padzero")) padzero = true;
+        else if (!std::strcmp(argv[i], "--lk") && i + 1 < argc) kLK = std::atoi(argv[++i]);
     }
     if (xclbin.empty() || data.empty()) {
-        std::printf("usage: %s --xclbin <path> --data <dir> [--runs N] [--out o.bin]\n", argv[0]);
+        std::printf("usage: %s --xclbin <path> --data <dir> [--runs N] [--out o.bin] [--lk 256|128]\n", argv[0]);
         return 1;
     }
+    if (kSeq % kLK != 0) {
+        std::printf("--lk %d does not divide seq %d\n", kLK, kSeq);
+        return 1;
+    }
+    std::printf("config: LQ=%d LK=%d (%d KV passes per Q tile)\n", kLQ, kLK, kSeq / kLK);
 
     const auto qh = read_bf16(data + "/q.bin", std::size_t(kSeq) * kDim);
     const auto kh = read_bf16(data + "/k.bin", std::size_t(kSeq) * kDim);
@@ -138,7 +147,7 @@ int main(int argc, char** argv) {
     setup_SHM_configuration<bf16, bf16>(*app.seq(), config, batch, 1.0f / std::sqrt((float)kDH));
 
     // k/v buffers are deliberately oversized (4096 rows): rows 1536..4095 are
-    // filled with garbage to prove the 6 KV passes never read past S.
+    // filled with garbage to prove the KV passes never read past S.
     constexpr int kPadRows = 4096;
     auto qbuf = app.create_bo_buffer<bf16>(std::size_t(kSeq) * kDim);
     auto kbuf = app.create_bo_buffer<bf16>(std::size_t(kPadRows) * kDim);

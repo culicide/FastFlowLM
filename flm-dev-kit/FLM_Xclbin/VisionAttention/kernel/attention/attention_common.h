@@ -1541,3 +1541,283 @@ void apply_padding_mask(
 
 
 #endif
+// ============================================================================
+// FP32 score path (FP32S variants).
+//
+// The bf16 path above stores Q@K^T in bf16 and runs the online softmax on bf16
+// vectors. bf16 has an 8-bit mantissa, so every score carries a ~0.4% relative
+// error, which acts as a temperature error on the softmax. The helpers below
+// keep S in fp32 from the MMUL store through max/exp2/sum and the O rescaling,
+// and convert to bf16 only for the P operand of the P@V MMUL (which is a bf16
+// MMUL and cannot take fp32 input).
+//
+// The ATTN_EXP2_MCORR correction applies to the fp32 path as well: the hardware
+// exp2 is linear between integers (y = 2^n (1+f), up to 6% high mid-way)
+// whatever the output type, so the same minimax correction is used, with the
+// mantissa extracted from the fp32 bit pattern instead of the bf16 one.
+// ============================================================================
+
+// fp32-input exp2.
+//
+// Hardware constraint: on XDNA2 aie::exp2 is declared
+//     requires(arch::is(arch::XDNA_2) && Utils::is_one_of_v<TR, bfloat16>)
+// so the elementary unit can only emit bf16; there is no fp32 exp2 instruction.
+// The fp32 path therefore keeps everything that determines the value in fp32 --
+// the argument (S - m_new) * log2e at full fp32 precision, the row sum and the
+// O rescaling -- and widens the bf16 result of the hardware instruction back to
+// fp32 before the correction. The bf16 quantisation of the exp value itself is
+// not a loss for the numerator: P is bf16 on its way into the P@V MMUL anyway.
+// The ATTN_EXP2_MCORR correction is applied in fp32 on the widened value, so the
+// denominator l_i keeps more than 8 mantissa bits.
+template <int m>
+inline aie::vector<float, m> exp2_f32_noLUT(aie::vector<float, m> &x)
+{
+    constexpr float min_clamp = -126.0f;   // fp32 exp2 flushes below this
+    constexpr float max_clamp = 127.0f;
+    // fp32(log2e) is within 1.3e-8 relative of the true constant, so unlike the
+    // bf16 path no residue correction is needed here.
+    constexpr float log2e = 1.4426950408889634f;
+
+    aie::vector<float, m> min_value = aie::broadcast<float, m>(min_clamp);
+    aie::vector<float, m> max_value = aie::broadcast<float, m>(max_clamp);
+    aie::vector<float, m> cur_x = aie::clamp(x, min_value, max_value);
+
+    aie::accum<accfloat, m> scaled = aie::mul(cur_x, aie::broadcast<float, m>(log2e));
+    aie::vector<bfloat16, m> y_bf16 = aie::exp2<bfloat16>(scaled.template to_vector<float>());
+
+    aie::accum<accfloat, m> widen;
+    widen.from_vector(y_bf16);
+    aie::vector<float, m> res = widen.template to_vector<float>();
+
+#ifdef ATTN_EXP2_MCORR
+    // c(mb) ~ 2^f / (1 + f) = 1 - k (mb - 1)(2 - mb) with k = 0.2355 (minimax,
+    // 0.5% max error); mb is y with its exponent field forced to that of 1.0.
+    // Same-width cast_to is a bit reinterpretation (the bf16 path above relies on
+    // it for bf16<->int16); float<->int32 is the same 32-bit case.
+    constexpr float k = 0.2355f;
+    aie::vector<int32, m> ybits = res.template cast_to<int32>();
+    aie::vector<float, m> mb =
+        aie::bit_or(aie::bit_and(ybits, aie::broadcast<int32, m>((int32)0x007FFFFF)),
+                    aie::broadcast<int32, m>((int32)0x3F800000))
+            .template cast_to<float>();
+    aie::accum<accfloat, m> h_acc(aie::broadcast<float, m>(-3.0f * k));
+    aie::vector<float, m> h = aie::mac(h_acc, mb, k).template to_vector<float>();
+    aie::accum<accfloat, m> c_acc(aie::broadcast<float, m>(1.0f + 2.0f * k));
+    aie::vector<float, m> c = aie::mac(c_acc, h, mb).template to_vector<float>();
+    res = aie::mul(res, c).template to_vector<float>();
+#endif
+
+    return res;
+}
+
+// fp32 counterpart of find_m_new_using_gt_and_reduce_max (non-causal).
+template <int m, int k, int r, int t>
+void find_m_new_using_gt_and_reduce_max_f32(
+    float* __restrict S_buffer,   // m x k, rxt blocks in row block major
+    float* __restrict m_i,        // old per-row max, size m
+    float* __restrict m_i_new     // new per-row max, size m
+){
+    static_assert(k % t == 0);
+    static_assert(m % r == 0);
+
+    aie::vector<float, r * t> cur_max_s;
+    AIE_PREPARE_FOR_PIPELINING
+    AIE_LOOP_RANGE(m / r, m / r)
+    for (int i = 0; i < m; i += r) {
+
+        broadcast_vector_to_mm<float, r, t>(cur_max_s, m_i + i);
+
+        AIE_PREPARE_FOR_PIPELINING
+        AIE_LOOP_RANGE(k / t, k / t)
+        for (int j = 0; j < k; j += t) {
+            aie::vector<float, r * t> data_block = aie::load_v<r * t>(S_buffer + i * k + j * r);
+            aie::mask<r * t> gt_mask = aie::gt(data_block, cur_max_s);
+            cur_max_s = aie::select(cur_max_s, data_block, gt_mask);
+        }
+
+        AIE_PREPARE_FOR_PIPELINING
+        AIE_LOOP_RANGE(r, r)
+        AIE_PEANO_UNROLL_FULL
+        for (unsigned l = 0; l < r; l++) {
+            aie::vector<float, t> cur_row_vec = cur_max_s.template extract<t>(l);
+            m_i_new[i + l] = aie::reduce_max(cur_row_vec);
+        }
+    }
+}
+
+// fp32 counterpart of calculate_exp_difference: exp_old = exp2(m_i - m_i_new).
+template <int size>
+void calculate_exp_difference_f32(
+    float* __restrict m_i,
+    float* __restrict m_i_new,
+    float* __restrict exp_diff_vec
+){
+    AIE_PREPARE_FOR_PIPELINING
+    AIE_LOOP_RANGE(size, size)
+    for (int i = 0; i < size; i += size) {
+        aie::vector<float, size> old_m_vec = aie::load_v<size>(m_i + i);
+        aie::vector<float, size> new_m_vec = aie::load_v<size>(m_i_new + i);
+        aie::vector<float, size> diff_vec = aie::sub(old_m_vec, new_m_vec);
+        aie::store_v(exp_diff_vec + i, exp2_f32_noLUT<size>(diff_vec));
+    }
+}
+
+// l_i = l_i * exp_old, both fp32 (no bf16 widening path, so no accuracy-safe
+// helper is needed: a single fp32 multiply is one rounding).
+template <int m, int vec_size = 16>
+void vec_dot_f32_intrinsic(
+    float* __restrict vec_a,
+    float* __restrict vec_b,
+    float* __restrict result
+){
+    static_assert(m % vec_size == 0);
+    AIE_PREPARE_FOR_PIPELINING
+    AIE_LOOP_RANGE(m / vec_size, m / vec_size)
+    for (int i = 0; i < m; i += vec_size) {
+        aie::vector<float, vec_size> a_vec = aie::load_v<vec_size>(vec_a + i);
+        aie::vector<float, vec_size> b_vec = aie::load_v<vec_size>(vec_b + i);
+        aie::accum<accfloat, vec_size> res = aie::mul(a_vec, b_vec);
+        aie::store_v(result + i, res.template to_vector<float>());
+    }
+}
+
+// fp32 counterpart of calculate_Pij_unnormalize_and_sum_pij. Unlike the bf16
+// version, P is NOT written back over S: it goes to its own bf16 buffer, which
+// is the only place the score precision is dropped before the P@V MMUL.
+template <int m, int k, int r, int t, typename OUT_T>
+void calculate_Pij_unnormalize_and_sum_pij_f32(
+    float* __restrict S_buffer,        // m x k, rxt blocks in row block major (fp32)
+    float* __restrict m_new,           // size m
+    bfloat16* __restrict P_buffer,     // m x k, same block layout (bf16 out)
+    OUT_T* __restrict pij_row_sum_buffer // accumulated in place, not zeroed
+){
+    static_assert(m % r == 0);
+    static_assert(k % t == 0);
+
+    constexpr int accum_vec_size = r * t;
+    static_assert(accum_vec_size >= t);
+    static_assert(accum_vec_size % t == 0);
+
+    aie::vector<float, accum_vec_size> pij_row_sum_vec;
+    aie::vector<float, accum_vec_size> m_new_broadcast_vec;
+    aie::accum<accfloat, accum_vec_size> p_acc;
+
+    AIE_PREPARE_FOR_PIPELINING
+    AIE_LOOP_RANGE(m / r, m / r)
+    for (int i = 0; i < m; i += r) {
+
+        pij_row_sum_vec = aie::zeros<float, accum_vec_size>();
+        broadcast_vector_to_mm<float, r, t>(m_new_broadcast_vec, m_new + i);
+
+        constexpr int total_iter = (k / t);
+        float* cur_s = S_buffer + i * k;
+        bfloat16* cur_p = P_buffer + i * k;
+
+        AIE_PREPARE_FOR_PIPELINING
+        AIE_LOOP_RANGE(total_iter, total_iter)
+        for (int idx = 0; idx < total_iter; idx++) {
+            aie::vector<float, accum_vec_size> s = aie::load_v<accum_vec_size>(cur_s);
+
+            s = aie::sub(s, m_new_broadcast_vec);
+            s = exp2_f32_noLUT<accum_vec_size>(s);
+
+            pij_row_sum_vec = aie::add(pij_row_sum_vec, s);
+
+            // the only bf16 rounding of the whole score path
+            p_acc.from_vector(s);
+            aie::store_v(cur_p, p_acc.template to_vector<bfloat16>());
+
+            cur_s += accum_vec_size;
+            cur_p += accum_vec_size;
+        }
+
+        AIE_PREPARE_FOR_PIPELINING
+        AIE_LOOP_RANGE(r, r)
+        AIE_PEANO_UNROLL_FULL
+        for (int r_idx = 0; r_idx < r; r_idx++) {
+            aie::vector<float, t> row_vec = pij_row_sum_vec.template extract<t>(r_idx);
+            float reduce_res = aie::reduce_add(row_vec);
+            pij_row_sum_buffer[i + r_idx] = AIE_FADD_NONNEG(pij_row_sum_buffer[i + r_idx], reduce_res);
+        }
+    }
+}
+
+// fp32 counterpart of calculate_Oij_mul_exp_old (exp_old is fp32 here).
+template <int m, int k, int r, int t, int accum_vec_size = 16>
+void calculate_Oij_mul_exp_old_f32(
+    float* __restrict O_buffer,   // m x k, rxt blocks in row block major
+    float* __restrict exp_old     // size m
+){
+    static_assert(m % r == 0);
+    static_assert(k % t == 0);
+    static_assert((r * t) % accum_vec_size == 0);
+    static_assert(accum_vec_size >= t);
+    static_assert(accum_vec_size % t == 0, "t must divide accum_vec_size for correct broadcasting");
+
+    constexpr int r_per_accum_vec = accum_vec_size / t;
+    constexpr int num_accum_vec = (r * t) / accum_vec_size;
+
+    aie::vector<float, accum_vec_size> exp_old_broadcast_vec[num_accum_vec];
+
+    for (int i = 0; i < m; i += r) {
+
+        AIE_PEANO_UNROLL_FULL
+        for (int r_idx = 0; r_idx < r; r_idx++) {
+            int v = r_idx / r_per_accum_vec;
+            int l = r_idx % r_per_accum_vec;
+            aie::vector<float, t> row_vec = aie::broadcast<float, t>(exp_old[i + r_idx]);
+            exp_old_broadcast_vec[v].template insert<t>(l, row_vec);
+        }
+
+        constexpr int total_iter = (k / t) * num_accum_vec;
+        float* cur_o = O_buffer + i * k;
+
+        AIE_PREPARE_FOR_PIPELINING
+        AIE_LOOP_RANGE(total_iter, total_iter)
+        for (int idx = 0; idx < total_iter; idx++) {
+            int l = idx % num_accum_vec;
+            aie::vector<float, accum_vec_size> o = aie::load_v<accum_vec_size>(cur_o);
+            aie::accum<accfloat, accum_vec_size> res = aie::mul(o, exp_old_broadcast_vec[l]);
+            aie::store_v(cur_o, res.template to_vector<float>());
+            cur_o += accum_vec_size;
+        }
+    }
+}
+
+// fp32 counterpart of apply_padding_mask.
+template <int m, int n, int r, int t>
+void apply_padding_mask_f32(
+    float* __restrict S_buffer,  // m x n, rxt blocks in row block major
+    int valid_n
+){
+    static_assert(t == 8);
+    static_assert(n % t == 0);
+    static_assert(m % r == 0);
+
+    int n_mod_t = valid_n % t;
+    int n_div_t = valid_n / t;
+
+    aie::vector<float, r * t> neg_inf_vec = aie::broadcast<float, r * t>(NEG_INF_FP32);
+
+    aie::mask<r * t> partial_padding_mask = aie::mask<r * t>(true);
+    if (n_mod_t != 0) {
+        for (int i = 0; i < r; i++) {
+            for (int j = 0; j < n_mod_t; j++) {
+                partial_padding_mask.clear(i * t + j);
+            }
+        }
+    }
+
+    for (int i = 0; i < m; i += r) {
+        int j = n_div_t * t;
+        if (j < n && n_mod_t != 0) {
+            aie::vector<float, r * t> S_block = aie::load_v<r * t>(S_buffer + i * n + j * r);
+            aie::vector<float, r * t> masked_S_block = aie::select(S_block, neg_inf_vec, partial_padding_mask);
+            aie::store_v(S_buffer + i * n + j * r, masked_S_block);
+            j += t;
+        }
+        for (; j < n; j += t) {
+            aie::store_v(S_buffer + i * n + j * r, neg_inf_vec);
+        }
+    }
+}
