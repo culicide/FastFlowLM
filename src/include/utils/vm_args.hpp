@@ -26,6 +26,7 @@ inline void print_help(po::options_description& general) {
     std::cout << "Commands:" << std::endl;
     std::cout << "  run <model_tag>     - Run the model interactively" << std::endl;
     std::cout << "  tts <model_tag> \"<text>\" - Speak a text into a WAV file (a text-to-speech model)" << std::endl;
+    std::cout << "  image \"<prompt>\"  - Generate an image with flux2-klein:4b (FLM_FLUX2_ASSETS; --size, --seed, -o)" << std::endl;
     std::cout << "  serve <model_tag>   - Start the  server" << std::endl;
     std::cout << "  serve <npu_model_tag> <gpu_model_tag> - Start the server with both models loaded" << std::endl;
     std::cout << "  pull <model_tag>    - Download model files if not present" << std::endl;
@@ -117,7 +118,7 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
             ("language", po::value<std::string>(&parsed_args.tts_language)->default_value("auto"),
              "For tts: auto, or the language of the text (english, chinese, german, ...)")
             ("seed", po::value<unsigned long long>(&parsed_args.tts_seed)->default_value(0),
-             "For tts: the sampling seed (the same seed gives the same audio on the same build)")
+             "For tts and image: the sampling seed (the same seed gives the same output on the same build)")
             ("ref-audio", po::value<std::string>(&parsed_args.tts_ref_audio)->default_value(""),
              "For tts with qwen3-tts:1.7b-base: the voice to clone, a WAV, FLAC or MP3 clip of 0.5 to 30 s")
             ("ref-text", po::value<std::string>(&parsed_args.tts_ref_text)->default_value(""),
@@ -125,7 +126,9 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
             ("x-vector-only", po::bool_switch(&parsed_args.tts_x_vector_only),
              "For tts with --ref-audio: use only the voice timbre, even with --ref-text")
             ("output,o", po::value<std::string>(&parsed_args.tts_output)->default_value("speech.wav"),
-             "For tts: the WAV file to write (24 kHz, 16-bit, mono)")
+             "For tts: the WAV file to write (24 kHz, 16-bit, mono); for image: the PNG file")
+            ("size", po::value<std::string>(&parsed_args.image_size)->default_value("512x512"),
+             "For image: the output size \"WxH\", both multiples of 16 in [256, 1536] (default 512x512)")
             ("embed,e", po::value<std::string>(&embed_arg)->default_value("0"),
             "Embedding model to load: a model tag (e.g. embed-gemma:300m), 1 = the default embedding model, 0 = none")
             ("decision,d", po::value<std::string>(&parsed_args.decision)->default_value(""),
@@ -363,6 +366,8 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
             const auto& argument = vm["argument"].as<std::string>();
             if (parsed_args.command == "tts") {
                 parsed_args.tts_text = argument;
+            } else if (parsed_args.command == "image") {
+                parsed_args.image_prompt = argument;
             } else if (parsed_args.command == "serve") {
                 for (const auto& tag : {parsed_args.model_tag, argument}) {
                     if (tag.empty() || tag == "auto" || tag == "model-faker") {
@@ -388,12 +393,22 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
                 return false;
             }
         }
+        if (parsed_args.command == "image" && parsed_args.image_prompt.empty() &&
+            !parsed_args.model_tag.empty()) {
+            // `flm image "<prompt>"` has no model tag: the prompt lands in the
+            // model_tag slot (second positional); adopt it as the prompt.
+            parsed_args.image_prompt = parsed_args.model_tag;
+            parsed_args.model_tag.clear();
+        }
         if (!parsed_args.tts_tag.empty() && (parsed_args.command != "serve" || vm.count("version"))) {
             std::cerr << "Error: --tts is only supported with serve; use `flm tts <tag> \"<text>\"` to speak a text" << std::endl;
             return false;
         }
         for (const char* name : {"voice", "instructions", "language", "seed", "output", "ref-audio", "ref-text", "x-vector-only"}) {
-            if (!vm[name].defaulted() && parsed_args.command != "tts") {
+            // --seed and -o/--output are shared with the image command.
+            const bool shared = parsed_args.command == "image" &&
+                                (std::string(name) == "seed" || std::string(name) == "output");
+            if (!vm[name].defaulted() && parsed_args.command != "tts" && !shared) {
                 std::cerr << "Error: --" << name << " is only supported with tts" << std::endl;
                 return false;
             }

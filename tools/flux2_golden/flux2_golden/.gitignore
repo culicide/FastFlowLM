@@ -1,0 +1,3 @@
+# flux2_golden: les gros tenseurs binaires sont régénérés par dump_golden.py,
+# seuls le script, metadata.json et VERIFICATION.md sont versionnés.
+*.bin

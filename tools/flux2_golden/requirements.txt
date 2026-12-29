@@ -1,0 +1,10 @@
+# Python deps for dump_golden.py (Phase 1 golden vectors)
+# Flux2KleinPipeline requires diffusers >= 0.37 (Flux2 support).
+torch>=2.6
+torchvision
+diffusers>=0.37
+transformers>=4.56
+safetensors
+numpy
+pillow
+accelerate

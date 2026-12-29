@@ -332,6 +332,10 @@ inline std::optional<ojson> validate_generate(const ojson& r) { return require_s
 /// POST /api/chat: "messages" (array).
 inline std::optional<ojson> validate_chat(const ojson& r) { return require_array(r, "messages"); }
 
+/// POST /v1/images/generations: "prompt" (string). size/n/response_format are
+/// validated in image_handler.cpp where their semantics are known.
+inline std::optional<ojson> validate_images_generations(const ojson& r) { return require_string(r, "prompt"); }
+
 /// Embedding requests name a model and supply input; providers validate each input item's contents.
 inline std::optional<ojson> validate_embeddings(const ojson& r) {
     if (auto e = require_string(r, "model")) return e;
