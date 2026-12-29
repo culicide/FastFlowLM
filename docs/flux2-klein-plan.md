@@ -278,3 +278,14 @@ doit diviser par ~4.
 - Critères live-text : unitaires stricts (cos texte ≥ 0,999, chaque
   dit_out cos ≥ 0,994) + image `mean ≤ 8/255`, `PSNR ≥ 27 dB`. run_test.sh
   **ALL PASS** : mean 5,35, PSNR 27,09 dB, préfill 2,8–5 s.
+
+### Phase 7 close — déport iGPU HIP (2027-01-03, gfx1151 / ROCm 7.2.4)
+
+- VAE decode et joint-attention sur le iGPU derrière `-DFLM_FLUX2_HIP=ON`,
+  bascule dynamique `auto|hip|cpu` selon `gpu_busy_percent` (co-location
+  Crucible). Détails, build et mesures : `docs/flux2-klein-phase7-hip.md`.
+- Gates : attention cos **1,00000000** (oracle fp64, 3 géométries) ; VAE
+  standalone **73,1 dB** (≥ 50) ; `run_test.sh` **ALL PASS** en 27,7 s ;
+  bascule auto vérifiée (95 % busy → cpu, repos → hip).
+- Écarts mesurés vs cadrage : VAE 0,80 s (cible 0,4 s, trafic im2col
+  dominant) ; attention CPU réelle ~0,7 s/step (pas 4,6) → gain e2e −2,3 s.
