@@ -12,6 +12,7 @@
 #include <stdexcept>
 
 #include "flux2_mtrand.hpp"
+#include "flux2_hip_probe.hpp"
 
 namespace flm::flux2 {
 
@@ -118,6 +119,9 @@ std::vector<std::uint8_t> Flux2Engine::generate(std::uint64_t seed, const std::s
                                                 int width, int height) {
     std::lock_guard<std::mutex> lock(mu_);
     if (!loaded_) throw std::runtime_error("flux2 engine: not loaded");
+    // Phase 7: resolve HIP-vs-CPU backends once per generate() (sysfs probe,
+    // never in the block loop). Crucible on the iGPU keeps flux2 on CPU.
+    flux2::hip::refresh_backends();
     if (width % 16 != 0 || height % 16 != 0 || width < 256 || height < 256 ||
         width > 1536 || height > 1536)
         throw std::invalid_argument(

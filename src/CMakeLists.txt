@@ -549,6 +549,31 @@ if(FLM_FLUX2_NPU)
     endif()
 endif()
 
+# ———————————————————————————————————————————————
+# flux2-klein iGPU HIP backend (Phase 7): VAE decode + FlashAttention on the
+# integrated Radeon (gfx1151), with runtime load-based selection against the
+# Crucible co-tenant. Auto-detected: silently disabled when ROCm/HIP is not
+# installed. Runtime switches: FLM_FLUX2_ATTN_BACKEND / FLM_FLUX2_VAE_BACKEND.
+# ———————————————————————————————————————————————
+option(FLM_FLUX2_HIP "flux2 iGPU HIP backend (VAE + attention)" ON)
+if(FLM_FLUX2_HIP)
+    find_program(FLM_HIPCC hipcc HINTS /opt/rocm/bin /usr/lib/rocm/bin ENV ROCM_PATH)
+    find_path(FLM_HIP_INC hip/hip_runtime.h HINTS /opt/rocm/include /usr/include ENV ROCM_PATH)
+    find_library(FLM_ROCBLAS rocblas HINTS /opt/rocm/lib /usr/lib/x86_64-linux-gnu ENV ROCM_PATH)
+    if(NOT FLM_HIPCC OR NOT FLM_HIP_INC OR NOT FLM_ROCBLAS)
+        message(STATUS "FLM_FLUX2_HIP: ROCm/HIP not found (hipcc='${FLM_HIPCC}' headers='${FLM_HIP_INC}' rocblas='${FLM_ROCBLAS}') - iGPU backend disabled")
+        set(FLM_FLUX2_HIP OFF)
+    else()
+        set(FLM_HIP_ARCH "gfx1151" CACHE STRING "HIP offload architecture (Strix Halo: gfx1151)")
+        get_filename_component(FLM_ROCBLAS_DIR "${FLM_ROCBLAS}" DIRECTORY)
+        message(STATUS "FLM_FLUX2_HIP: hipcc=${FLM_HIPCC} arch=${FLM_HIP_ARCH} rocblas=${FLM_ROCBLAS}")
+        target_compile_definitions(flm PUBLIC FLM_FLUX2_HIP=1)
+        target_include_directories(flm PRIVATE "${FLM_HIP_INC}")
+        target_link_directories(flm PRIVATE "${FLM_ROCBLAS_DIR}")
+        target_link_libraries(flm PRIVATE rocblas amdhip64)
+    endif()
+endif()
+
 if(WIN32 AND NOT VCPKG_TOOLCHAIN AND NOT FLM_WIN_DEPS_PREFIX)
     # Bare CI runner: standalone Boost by absolute path, vendored curl headers.
     target_include_directories(flm PUBLIC
