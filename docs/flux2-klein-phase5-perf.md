@@ -158,11 +158,23 @@ texte 2,8 s + DiT 4×6,8 s + VAE 2,0 s ≈ **32 s** ; premier run après boot �
   vs décodage complet, mean 6,9/255).
 - **CLI `flm image`** (`9a566d9`) : `flm image "<prompt>" [--size WxH] [--seed N]
   [-o out.png]`, moteur in-process via `FLM_FLUX2_ASSETS` (pattern `flm tts`).
-  Corps `run_image` vérifié en `-fsyntax-only` contre les vraies en-têtes
-  (le conteneur aie-build n'a pas boost/curl pour builder le binaire complet).
 - **Benchmark diffusers CPU** : `Flux2KleinPipeline` bf16 sur CPU **M1 Pro
   (10 cœurs, 32 GB)** : 512×512, 4 étapes — **> 77 min sans terminer**
   (arrêté ; bf16 sans accélération sur M1, exécution mono-thread une grande
   partie du temps). Référence FastFlowLM Zen 5 + NPU : **32 s** la même image.
   Matériels différents : comparaison d'ordre de grandeur, pas un face-à-face —
   le CPU pur sans bf16 tensor est hors jeu pour ce modèle.
+- **Binaire complet `flm` validé sur Zen 5** (`829a737`) : image conteneur
+  `flm-build:latest` (aie-build + libboost-all-dev, libcurl, libedit, pkg-config,
+  ninja, rustup stable 1.101 — cargo apt 1.75 rejette `edition2024`) ;
+  `cmake --preset linux-default -DFLM_FLUX2_NPU=ON` (xrt.pc corrigé vers le
+  préfixe extrait, `PKG_CONFIG_PATH` requis). Options : `FLM_FLUX2_NPU` compile
+  `flux2_npu_engine.cpp` (désormais gardé `#ifdef`) avec les en-têtes du kit et
+  XRT ; `FLM_FLUX2_NATIVE` (défaut ON) ajoute `-march=native` — sans lui
+  l'attention AVX-512 retombe en scalaire : **372,8 s → 62,9 s** sur
+  1024×576. Mesures réelles : `flm image "Un phare breton au coucher du
+  soleil" --size 1024x576 --seed 7` → **62,9 s** ; `flm serve model-faker` +
+  `POST /v1/images/generations` 512×512 seed 42 → **29,9 s**, gate golden
+  **PASS** (mean 5,03/255, PSNR 27,64 dB). `flm image` géré avant le lookup
+  `model_list.json` (assets via `FLM_FLUX2_ASSETS`) ; `--seed`/`-o` partagés
+  avec `tts` ; prompt positionnel nu adopté comme prompt image.
