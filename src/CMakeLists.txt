@@ -567,10 +567,35 @@ if(FLM_FLUX2_HIP)
         set(FLM_HIP_ARCH "gfx1151" CACHE STRING "HIP offload architecture (Strix Halo: gfx1151)")
         get_filename_component(FLM_ROCBLAS_DIR "${FLM_ROCBLAS}" DIRECTORY)
         message(STATUS "FLM_FLUX2_HIP: hipcc=${FLM_HIPCC} arch=${FLM_HIP_ARCH} rocblas=${FLM_ROCBLAS}")
-        target_compile_definitions(flm PUBLIC FLM_FLUX2_HIP=1)
+        target_compile_definitions(flm PUBLIC FLM_FLUX2_HIP=1 __HIP_PLATFORM_AMD__=1)
         target_include_directories(flm PRIVATE "${FLM_HIP_INC}")
         target_link_directories(flm PRIVATE "${FLM_ROCBLAS_DIR}")
         target_link_libraries(flm PRIVATE rocblas amdhip64)
+        # Device code is compiled by the ROCm clang (the /usr/bin/hipcc wrapper
+        # may still resolve to an older Ubuntu clang). One object per .hip file,
+        # linked into flm. -ffp-contract=off matches the host flux2 build
+        # (project rule: reproducible rounding).
+        find_program(FLM_HIP_CLANG clang++ HINTS /opt/rocm/lib/llvm/bin REQUIRED)
+        get_filename_component(FLM_ROCM_PATH "${FLM_HIP_INC}" DIRECTORY)
+        set(FLM_HIP_OBJS "")
+        foreach(_hs common/flux2/flux2_attn_hip.hip common/flux2/flux2_vae_hip.hip)
+            get_filename_component(_hb "${_hs}" NAME_WE)
+            set(_ho "${CMAKE_CURRENT_BINARY_DIR}/hip_objs/${_hb}.o")
+            add_custom_command(OUTPUT "${_ho}"
+                COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/hip_objs"
+                COMMAND ${FLM_HIP_CLANG} --rocm-path=${FLM_ROCM_PATH}
+                        "--offload-arch=${FLM_HIP_ARCH}" --offload-host-device
+                        -O3 -ffp-contract=off -fPIC -std=c++20
+                        -I"${CMAKE_CURRENT_SOURCE_DIR}/common/flux2" -I"${FLM_HIP_INC}"
+                        -x hip -c "${CMAKE_CURRENT_SOURCE_DIR}/${_hs}" -o "${_ho}"
+                DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${_hs}"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/common/flux2/flux2_vae.hpp"
+                COMMENT "HIP ${_hs} -> ${_hb}.o")
+            list(APPEND FLM_HIP_OBJS "${_ho}")
+        endforeach()
+        add_custom_target(flm_hip_objs DEPENDS ${FLM_HIP_OBJS})
+        add_dependencies(flm flm_hip_objs)
+        target_sources(flm PRIVATE ${FLM_HIP_OBJS})
     endif()
 endif()
 

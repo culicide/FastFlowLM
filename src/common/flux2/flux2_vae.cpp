@@ -4,12 +4,17 @@
  * \brief FLUX.2 VAE decoder implementation (fp32 CPU, AVX-512 GEMM path).
  */
 #include "flux2_vae.hpp"
+#ifdef FLM_FLUX2_HIP
+#include "flux2_hip_probe.hpp"
+#include "flux2_vae_hip.hpp"
+#endif
 
 #include <algorithm>
 #include <atomic>
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -602,6 +607,23 @@ void VaeDecoder::to_image_01(std::vector<float>& rgb_pm1) {
 }
 
 void VaeDecoder::decode_impl(const float* z, int lat_h, int lat_w, std::vector<float>& out) {
+#ifdef FLM_FLUX2_HIP
+    // Phase 7: iGPU decode when selected; failure latches back to the CPU path
+    // for the rest of this generate(). Tiling (decode) is untouched: it calls
+    // this per tile, so HIP runs per tile too and keeps the RSS/VRAM bound.
+    if (hip::vae_now() == hip::Backend::Hip) {
+        if (vae_hip_decode(w_, z, lat_h, lat_w, out)) return;
+        hip::demote_vae_to_cpu();
+    }
+#endif
+    // Phase 7 debug: FLM_VAE_DUMP=<dir> writes stage tensors for HIP-vs-CPU diff.
+    const char* dump_dir = std::getenv("FLM_VAE_DUMP");
+    auto dump = [&](int n, const float* p, size_t cnt) {
+        if (!dump_dir) return;
+        char path[512];
+        std::snprintf(path, sizeof path, "%s/stage%02d.bin", dump_dir, n);
+        if (FILE* f = std::fopen(path, "wb")) { std::fwrite(p, 4, cnt, f); std::fclose(f); }
+    };
     // Static ping-pong buffers: decode is serialized (engine mutex); reusing
     // them avoids ~0.7 GB of page faults per call. Physical size >= logical.
     static std::vector<float> x, y, buf, up, y2, out_r;
@@ -610,19 +632,24 @@ void VaeDecoder::decode_impl(const float* z, int lat_h, int lat_w, std::vector<f
     rsz(x, static_cast<size_t>(32) * lat_h * lat_w);
     conv2d(x.data(), z, w_.ptr("post_quant_conv.weight"), w_.ptr("post_quant_conv.bias"),
            32, 32, lat_h, lat_w, 1, 0);
+    dump(0, x.data(), static_cast<size_t>(32) * lat_h * lat_w);
     // conv_in: 3x3 32->512
     rsz(y, static_cast<size_t>(512) * lat_h * lat_w);
     conv2d(y.data(), x.data(), w_.ptr("decoder.conv_in.weight"), w_.ptr("decoder.conv_in.bias"),
            32, 512, lat_h, lat_w, 3, 1);
     x.swap(y);
+    dump(1, x.data(), static_cast<size_t>(512) * lat_h * lat_w);
     int C = 512, H = lat_h, W = lat_w;
     // mid block: resnet, attention, resnet (ping-pong buffers)
     rsz(buf, static_cast<size_t>(C) * H * W);
     resnet_block(w_, "decoder.mid_block.resnets.0", x.data(), buf.data(), C, C, H, W);
     x.swap(buf);
+    dump(2, x.data(), static_cast<size_t>(C) * H * W);
     mid_attention(w_, x.data(), C, H * W);
+    dump(3, x.data(), static_cast<size_t>(C) * H * W);
     resnet_block(w_, "decoder.mid_block.resnets.1", x.data(), buf.data(), C, C, H, W);
     x.swap(buf);
+    dump(4, x.data(), static_cast<size_t>(C) * H * W);
     // up blocks: [in, out, upsample] per block (matches the converted weight shapes)
     struct UpCfg { int in, out; bool upsample; };
     const UpCfg cfgs[4] = {{512, 512, true}, {512, 512, true}, {512, 256, true}, {256, 128, false}};
@@ -647,14 +674,17 @@ void VaeDecoder::decode_impl(const float* z, int lat_h, int lat_w, std::vector<f
             H = H2; W = W2;
         }
         C = cfg.out;
+        dump(10 + b, x.data(), static_cast<size_t>(C) * H * W);
     }
     // norm_out -> SiLU -> conv_out 128->3
     groupnorm(x.data(), C, static_cast<int64_t>(H) * W, 32,
               w_.ptr("decoder.conv_norm_out.weight"), w_.ptr("decoder.conv_norm_out.bias"));
     silu_inplace(x.data(), static_cast<size_t>(C) * H * W);
+    dump(20, x.data(), static_cast<size_t>(C) * H * W);
     out.assign(static_cast<size_t>(3) * H * W, 0.f);
     conv2d(out.data(), x.data(), w_.ptr("decoder.conv_out.weight"), w_.ptr("decoder.conv_out.bias"),
            C, 3, H, W, 3, 1);
+    dump(21, out.data(), out.size());
     if (g_conv_timing)
         std::printf("[stages] conv=%.2fs gn=%.2fs silu=%.2fs attn=%.2fs\n", g_conv_seconds.load(),
                     g_gn_seconds.load(), g_silu_seconds.load(), g_misc_seconds.load());
