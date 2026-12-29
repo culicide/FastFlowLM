@@ -7,6 +7,8 @@ description: "Comment j'ai forké FastFlowLM pour exploiter le NPU XDNA 2 : Mist
 
 # Mistral 5 Nano et génération d'images sur un seul AMD Strix Halo : comment j'ai forké FastFlowLM pour exploiter le NPU
 
+*Version anglaise : [English version](/blog/strix-halo-flux2-klein-en/)*
+
 Avec ses 128 Go de mémoire unifiée (122 Go utilisables sous Linux), son GPU RDNA 3.5 et son NPU XDNA 2 de 50 TOPS, l'AMD Strix Halo (Ryzen AI Max+ 395) change la donne pour l'IA locale sous Ubuntu 26.04.
 
 Sur cette machine, j'utilise **Mistral 5 Nano** (95B MoE, 6,7B paramètres actifs) via le moteur open source **Crucible** pour propulser mon agent de code Pi. Le pack quantifié occupe environ 56 Go de RAM : il reste donc plus de 65 Go de mémoire libre et un NPU XDNA 2 totalement inactif. J'ai voulu exploiter ces ressources disponibles pour ajouter la génération d'images locale (endpoint OpenAI `/v1/images/generations`) **sans ralentir le GPU ni compromettre la fluidité de Mistral 5 Nano**.
@@ -39,7 +41,7 @@ Le binaire compilé expose désormais la commande CLI `flm image` ainsi que la r
 | Métrique (Ryzen AI Max+ 395 / XDNA 2) | Départ (CPU C++ naïf) | Final (NPU + HIP opportuniste + AVX-512) |
 |---|---|---|
 | Chargement à froid des poids | 19,3 s | **~1,0 s** (cache disque mmap) |
-| Empreinte mémoire serveur | 24,0 Go RSS | **9,3 Go RSS + 2,4 Go GTT** (10,0 + 2,9 Go en 1024×576) |
+| Empreinte mémoire serveur | 16,0 Go RSS (pic 1024², avant tuilage) | **9,3 Go RSS + 2,4 Go GTT** (10,0 + 2,9 Go en 1024×576) |
 | Encodage texte (Qwen3-4B, 27 couches) | — | **2,8 s** (NPU) |
 | Diffusion DiT (4 pas, 512×512) | ~570 s (9 min 30) | **~24,1 s** (GEMM NPU + FlashAttn HIP/AVX-512) |
 | Décodage VAE (512×512) | 6,3 s | **0,80 s** (HIP gfx1151, PSNR 73,1 dB) |
@@ -55,11 +57,11 @@ Pourquoi un tel écart, et quel est l'intérêt de ce fork ?
 | Critère | vigenflow | Ce fork FastFlowLM |
 |---|---|---|
 | Vitesse (4 pas) | 7,66 s (en 1024×1024) | 27,7 s (512×512) / 48,3 s (1024×576) |
-| Précision / quantification | quantification agressive (INT4/W4A16) optimisée pour la vitesse | **zéro int8** : GEMM bfp16 sur NPU, attention fp32, VAE fp32/bf16 (PSNR 73,1 dB) |
+| Précision / quantification | poids BFP16, pipeline optimisé pour la vitesse (UI web, ComfyUI) | **zéro int8** : GEMM bfp16 sur NPU, attention fp32, VAE fp32/bf16, fidélité validée contre des vecteurs d'or PyTorch à chaque frontière (PSNR 73,1 dB VAE, cos 1,0 attention) |
 | Architecture & intégration | runtime Python/C++ dédié avec UI web et support ComfyUI | **binaire C++20 natif unique** (`flm`), API OpenAI native (`POST /v1/images/generations`) |
 | Cohabitation LLM GPU | conçu comme moteur principal | **arbitrage dynamique NPU/GPU/CPU** (`gpu_busy_percent`) pour ne jamais ralentir Crucible |
 
-En résumé : **vigenflow est imbattable** si l'objectif est la vitesse pure et une interface créative complète. Mon fork répond à un autre besoin : un serveur C++ autonome, sans dépendance Python, intégré nativement dans `flm serve`, avec une fidélité numérique stricte (aucune quantification 4 bits sur le VAE ou les attentions) et une gestion fine de la cohabitation avec un gros LLM de 95B paramètres sur le GPU.
+En résumé : **vigenflow est imbattable** si l'objectif est la vitesse pure et une interface créative complète. Mon fork répond à un autre besoin : un serveur C++ autonome, sans dépendance Python, intégré nativement dans `flm serve`, avec une fidélité numérique validée contre des vecteurs d'or à chaque frontière du pipeline (aucun int8 nulle part, reproductibilité bit-à-bit CLI/HTTP) et une gestion fine de la cohabitation avec un gros LLM de 95B paramètres sur le GPU.
 
 ## Cohabitation parfaite sur 128 Go
 
