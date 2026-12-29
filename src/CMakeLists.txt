@@ -556,6 +556,55 @@ if(FLM_FLUX2_NPU)
     endif()
 endif()
 
+# ———————————————————————————————————————————————
+# flux2-klein iGPU HIP backend (Phase 7): VAE decode + FlashAttention on the
+# integrated Radeon (gfx1151), with runtime load-based selection against the
+# Crucible co-tenant. Auto-detected: silently disabled when ROCm/HIP is not
+# installed. Runtime switches: FLM_FLUX2_ATTN_BACKEND / FLM_FLUX2_VAE_BACKEND.
+# ———————————————————————————————————————————————
+option(FLM_FLUX2_HIP "flux2 iGPU HIP backend (VAE + attention)" ON)
+if(FLM_FLUX2_HIP)
+    find_program(FLM_HIPCC hipcc HINTS /opt/rocm/bin /usr/lib/rocm/bin ENV ROCM_PATH)
+    find_path(FLM_HIP_INC hip/hip_runtime.h HINTS /opt/rocm/include /usr/include ENV ROCM_PATH)
+    find_library(FLM_ROCBLAS rocblas HINTS /opt/rocm/lib /usr/lib/x86_64-linux-gnu ENV ROCM_PATH)
+    if(NOT FLM_HIPCC OR NOT FLM_HIP_INC OR NOT FLM_ROCBLAS)
+        message(STATUS "FLM_FLUX2_HIP: ROCm/HIP not found (hipcc='${FLM_HIPCC}' headers='${FLM_HIP_INC}' rocblas='${FLM_ROCBLAS}') - iGPU backend disabled")
+        set(FLM_FLUX2_HIP OFF)
+    else()
+        set(FLM_HIP_ARCH "gfx1151" CACHE STRING "HIP offload architecture (Strix Halo: gfx1151)")
+        get_filename_component(FLM_ROCBLAS_DIR "${FLM_ROCBLAS}" DIRECTORY)
+        message(STATUS "FLM_FLUX2_HIP: hipcc=${FLM_HIPCC} arch=${FLM_HIP_ARCH} rocblas=${FLM_ROCBLAS}")
+        target_compile_definitions(flm PUBLIC FLM_FLUX2_HIP=1 __HIP_PLATFORM_AMD__=1)
+        target_include_directories(flm PRIVATE "${FLM_HIP_INC}")
+        target_link_directories(flm PRIVATE "${FLM_ROCBLAS_DIR}")
+        target_link_libraries(flm PRIVATE rocblas amdhip64)
+        # Device code is compiled by the ROCm clang (the /usr/bin/hipcc wrapper
+        # may still resolve to an older Ubuntu clang). One object per .hip file,
+        # linked into flm. -ffp-contract=off matches the host flux2 build
+        # (project rule: reproducible rounding).
+        find_program(FLM_HIP_CLANG clang++ HINTS /opt/rocm/lib/llvm/bin REQUIRED)
+        get_filename_component(FLM_ROCM_PATH "${FLM_HIP_INC}" DIRECTORY)
+        set(FLM_HIP_OBJS "")
+        foreach(_hs common/flux2/flux2_attn_hip.hip common/flux2/flux2_vae_hip.hip)
+            get_filename_component(_hb "${_hs}" NAME_WE)
+            set(_ho "${CMAKE_CURRENT_BINARY_DIR}/hip_objs/${_hb}.o")
+            add_custom_command(OUTPUT "${_ho}"
+                COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/hip_objs"
+                COMMAND ${FLM_HIP_CLANG} --rocm-path=${FLM_ROCM_PATH}
+                        "--offload-arch=${FLM_HIP_ARCH}" --offload-host-device
+                        -O3 -ffp-contract=off -fPIC -std=c++20
+                        -I"${CMAKE_CURRENT_SOURCE_DIR}/common/flux2" -I"${FLM_HIP_INC}"
+                        -x hip -c "${CMAKE_CURRENT_SOURCE_DIR}/${_hs}" -o "${_ho}"
+                DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${_hs}"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/common/flux2/flux2_vae.hpp"
+                COMMENT "HIP ${_hs} -> ${_hb}.o")
+            list(APPEND FLM_HIP_OBJS "${_ho}")
+        endforeach()
+        add_custom_target(flm_hip_objs DEPENDS ${FLM_HIP_OBJS})
+        add_dependencies(flm flm_hip_objs)
+        target_sources(flm PRIVATE ${FLM_HIP_OBJS})
+    endif()
+endif()
 
 if(WIN32 AND NOT VCPKG_TOOLCHAIN AND NOT FLM_WIN_DEPS_PREFIX)
     # Bare CI runner: standalone Boost by absolute path, vendored curl headers.
