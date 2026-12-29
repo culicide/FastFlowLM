@@ -45,6 +45,8 @@ nav_links:
         url: "/models/"
       - label: Benchmarks
         url: "/benchmarks/"
+      - label: "Case study: FLUX.2 + LLM on Strix Halo"
+        url: "/blog/strix-halo-flux2-klein/"
       # - label: Demos
       #   url: "/demos/"
   - label: Docs
