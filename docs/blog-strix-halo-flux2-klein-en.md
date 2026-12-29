@@ -12,6 +12,8 @@ description: "How I forked FastFlowLM to unlock the XDNA 2 NPU: Mistral 5 Nano o
   <a class="btn btn--primary" href="{{ '/blog/strix-halo-flux2-klein-en/' | relative_url }}">English</a>
 </div>
 
+![Illustration: a single Strix Halo SoC powering both an LLM (code brain) and image generation (lighthouse photo)]({{ '/assets/blog/hero-strix-halo.png' | relative_url }})
+
 With 128 GB of unified memory (122 GB usable under Linux), an RDNA 3.5 GPU, and a 50 TOPS XDNA 2 NPU, the AMD Strix Halo (Ryzen AI Max+ 395) is a game-changer for local AI on Ubuntu 26.04.
 
 On this machine, I run **Mistral 5 Nano** (95B MoE, 6.7B active parameters) through the open-source **Crucible** engine to power my coding agent, Pi. The quantized model pack takes up roughly 56 GB of RAM—leaving over 65 GB of free memory and an XDNA 2 NPU sitting completely idle. I wanted to put those spare resources to work by adding local image generation (an OpenAI-compatible `/v1/images/generations` endpoint) **without slowing down the GPU or hurting Mistral 5 Nano's throughput**.
@@ -51,6 +53,10 @@ The compiled binary now exposes both the `flm image` CLI command and the standar
 | End-to-end generation (512×512) | ~9 min 42 | **27.7 s** |
 | High-res generation (1024×576) | — | **48.3 s** (with auto VAE tiling) |
 
+![Breton lighthouse at sunset]({{ '/assets/blog/phare-breton.png' | relative_url })
+
+*Sample output: "Un phare breton au coucher du soleil", generated locally by FLUX.2 [klein] 4B on the NPU (768×768).*
+
 ## 4. How Does It Compare to vigenflow? Two Different Philosophies
 
 Before wrapping up, it is worth mentioning [vigenflow](https://github.com/jia1217/vigenflow), the open-source (Apache-2.0) project highlighted by AMD maintainers for visual generation on Ryzen AI. It already supports FLUX.2 [klein] 4B and posts impressive speeds: **7.66 seconds at 1024×1024** (4 steps) on a Ryzen AI 9 HX 370 (Strix Point, a smaller chip than Strix Halo), whereas my implementation takes 48.3 seconds at 1024×576 (and 27.7 s at 512×512).
@@ -67,5 +73,7 @@ Why the gap, and where does this fork fit in?
 In short: **vigenflow is unbeatable** if you want maximum speed and a full creative UI. My fork solves a different problem: a self-contained C++ server with zero Python dependencies, built natively into `flm serve`, with numerical fidelity validated against golden vectors at every pipeline boundary (no int8 anywhere, bit-exact CLI/HTTP reproducibility) and fine-grained coexistence with a 95B-parameter LLM running on the GPU.
 
 ## Seamless Coexistence on 128 GB
+
+![Illustration: two engines (blue text, green images) sharing one unified memory bar]({{ '/assets/blog/cohabitation.png' | relative_url }})
 
 Thanks to the mmap weight cache, spatial VAE tiling, and dynamic GPU-load routing, the entire image generation server uses only **~11.7 GB of total memory** (9.3 GB RSS + 2.4 GB GTT). Combined with the 56 GB footprint of Mistral 5 Nano in Crucible, the whole stack fits comfortably inside **~68 GB out of 122 GB usable RAM**—allowing my Pi agent to write code on the GPU while generating its own visual assets on the NPU, 100% locally.
