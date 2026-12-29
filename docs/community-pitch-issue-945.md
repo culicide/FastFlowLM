@@ -5,7 +5,7 @@
 
 ---
 
-Hi @tawei-amd — we forked FastFlowLM to run **FLUX.2 [klein] 4B image generation**
+Hi @tawei-amd — we forked FastFlowLM ([culicide/FastFlowLM](https://github.com/culicide/FastFlowLM), branch `flux2-klein`) to run **FLUX.2 [klein] 4B image generation**
 on a Ryzen AI MAX+ 395 (Strix Halo: XDNA2 NPU + gfx1151 iGPU + Zen 5, 122 GB
 unified memory). Six weeks in, the pipeline is end-to-end and reproducible.
 Sharing what we built and the AIE2p/XDNA2 findings that cost us the most time,
@@ -74,5 +74,5 @@ route + `flm image` CLI + the hybrid NPU/iGPU/CPU backend behind CMake options
 the AIE2p attention kernel limits and the HIP-side kernels (rocblas im2col
 bandwidth ceiling, the FP32S softmax experiment) before any PR shape is agreed?
 
-Happy to split the branch (62 commits, tagged `flux2-klein-v0.2.0`) however
+Happy to split the branch (65 commits, tagged `flux2-klein-v0.2.0`) however
 fits the roadmap best.
