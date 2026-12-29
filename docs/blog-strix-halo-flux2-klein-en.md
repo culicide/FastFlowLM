@@ -53,7 +53,7 @@ The compiled binary now exposes both the `flm image` CLI command and the standar
 | End-to-end generation (512×512) | ~9 min 42 | **27.7 s** |
 | High-res generation (1024×576) | — | **48.3 s** (with auto VAE tiling) |
 
-![Breton lighthouse at sunset]({{ '/assets/blog/phare-breton.png' | relative_url })
+![Breton lighthouse at sunset]({{ '/assets/blog/phare-breton.png' | relative_url }})
 
 *Sample output: "Un phare breton au coucher du soleil", generated locally by FLUX.2 [klein] 4B on the NPU (768×768).*
 

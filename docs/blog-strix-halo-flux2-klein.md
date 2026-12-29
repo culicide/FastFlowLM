@@ -12,7 +12,7 @@ description: "Comment j'ai forké FastFlowLM pour exploiter le NPU XDNA 2 : Mist
   <a class="btn btn--ghost" href="{{ '/blog/strix-halo-flux2-klein-en/' | relative_url }}">English</a>
 </div>
 
-![Illustration : un seul SoC Strix Halo alimentant à la fois un LLM (cerveau de code) et la génération d'images (photo de phare)]({{ '/assets/blog/hero-strix-halo.png' | relative_url })
+![Illustration : un seul SoC Strix Halo alimentant à la fois un LLM (cerveau de code) et la génération d'images (photo de phare)]({{ '/assets/blog/hero-strix-halo.png' | relative_url }})
 
 Avec ses 128 Go de mémoire unifiée (122 Go utilisables sous Linux), son GPU RDNA 3.5 et son NPU XDNA 2 de 50 TOPS, l'AMD Strix Halo (Ryzen AI Max+ 395) change la donne pour l'IA locale sous Ubuntu 26.04.
 
@@ -53,7 +53,7 @@ Le binaire compilé expose désormais la commande CLI `flm image` ainsi que la r
 | Génération complète (512×512) | ~9 min 42 | **27,7 s** |
 | Génération haute résolution (1024×576) | — | **48,3 s** (avec tuilage VAE auto) |
 
-![Phare breton au coucher du soleil]({{ '/assets/blog/phare-breton.png' | relative_url })
+![Phare breton au coucher du soleil]({{ '/assets/blog/phare-breton.png' | relative_url }})
 
 *Exemple de sortie : « Un phare breton au coucher du soleil », généré localement par FLUX.2 [klein] 4B sur NPU (768×768).*
 
@@ -74,6 +74,6 @@ En résumé : **vigenflow est imbattable** si l'objectif est la vitesse pure et 
 
 ## Cohabitation parfaite sur 128 Go
 
-![Illustration : deux moteurs (texte bleu, images vert) partageant une même barre de mémoire unifiée]({{ '/assets/blog/cohabitation.png' | relative_url })
+![Illustration : deux moteurs (texte bleu, images vert) partageant une même barre de mémoire unifiée]({{ '/assets/blog/cohabitation.png' | relative_url }})
 
 Grâce au cache mmap, au tuilage VAE et au routage dynamique selon l'occupation du GPU, l'ensemble du serveur d'images ne consomme qu'**environ 11,7 Go de mémoire totale** (9,3 Go RSS + 2,4 Go GTT). Couplés aux 56 Go de Mistral 5 Nano dans Crucible, l'ensemble tient dans **~68 Go sur 122 Go utilisables** : mon agent Pi peut ainsi coder sur le GPU et générer ses propres visuels sur le NPU en parallèle, 100 % en local.
