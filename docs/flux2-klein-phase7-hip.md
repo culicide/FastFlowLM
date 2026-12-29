@@ -115,6 +115,13 @@ cmake -S test/flux2_http_integration -B build-http-hip -DFLUX2_NPU=ON \
 
 ### Bugs trouvés en route (garde-fous ajoutés)
 
+- le binaire principal `flm` ne compilait **pas** les sources flux2 avec
+  `-ffp-contract=off` (seuls les harnais flux2 le faisaient) : contraction FMA
+  → image CLI ≠ image HTTP (PSNR 26,7 vs 27,4 dB). Fix : la règle de
+  reproductibilité est épinglée sur `common/flux2/flux2_*.cpp` +
+  `server/image_core.cpp` dans `src/CMakeLists.txt` — CLI et HTTP sortent
+  désormais le même PNG bit à bit.
+
 - softmax mid-attention lancé avec `C` octets de shared au lieu de `HW` →
   hors-limites (PSNR 8 dB) ; détecté par le dump d'étapes CPU-vs-HIP
   (`tools/flux2_hip/cmp_stages`).

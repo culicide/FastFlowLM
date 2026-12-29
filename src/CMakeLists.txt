@@ -289,6 +289,13 @@ endif()
 
 
 add_executable(flm ${SOURCES} ${HEADERS})
+# flux2 reproducibility rule (Phase 4): the standalone flux2 harnesses build
+# with -ffp-contract=off; the main binary must match or FMA contraction makes
+# flm and the harnesses diverge (measured: CLI vs HTTP image PSNR 26.7 vs
+# 27.4 dB). Pin the same sources here.
+file(GLOB FLM_FLUX2_CONTRACT_SRCS common/flux2/flux2_*.cpp server/image_core.cpp)
+set_source_files_properties(${FLM_FLUX2_CONTRACT_SRCS} TARGET_DIRECTORY flm
+    PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 if(WIN32)
     target_link_libraries(flm PRIVATE pdh)
 endif()
