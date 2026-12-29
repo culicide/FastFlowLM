@@ -393,12 +393,22 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
                 return false;
             }
         }
+        if (parsed_args.command == "image" && parsed_args.image_prompt.empty() &&
+            !parsed_args.model_tag.empty()) {
+            // `flm image "<prompt>"` has no model tag: the prompt lands in the
+            // model_tag slot (second positional); adopt it as the prompt.
+            parsed_args.image_prompt = parsed_args.model_tag;
+            parsed_args.model_tag.clear();
+        }
         if (!parsed_args.tts_tag.empty() && (parsed_args.command != "serve" || vm.count("version"))) {
             std::cerr << "Error: --tts is only supported with serve; use `flm tts <tag> \"<text>\"` to speak a text" << std::endl;
             return false;
         }
         for (const char* name : {"voice", "instructions", "language", "seed", "output", "ref-audio", "ref-text", "x-vector-only"}) {
-            if (!vm[name].defaulted() && parsed_args.command != "tts") {
+            // --seed and -o/--output are shared with the image command.
+            const bool shared = parsed_args.command == "image" &&
+                                (std::string(name) == "seed" || std::string(name) == "output");
+            if (!vm[name].defaulted() && parsed_args.command != "tts" && !shared) {
                 std::cerr << "Error: --" << name << " is only supported with tts" << std::endl;
                 return false;
             }

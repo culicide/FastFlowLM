@@ -863,6 +863,12 @@ static int run_flm(int argc, char* argv[]) {
         return 0;
     }
 
+    // image: flux2-klein:4b from FLM_FLUX2_ASSETS, in-process; no catalog entry
+    // and no model_list.json needed, so it is handled before the config lookup.
+    if (parsed_args.command == "image") {
+        return run_image(parsed_args);
+    }
+
     if (parsed_args.command == "uninstall") {
 #if defined(FLM_ENABLE_OGA_HIPEP)
         try {
@@ -925,11 +931,6 @@ static int run_flm(int argc, char* argv[]) {
     // validate opens its own probe device; do not open a model device first.
     if (parsed_args.command == "validate") {
         return sanity_check_npu_stack(false, parsed_args.json_output) ? 0 : 1;
-    }
-
-    // image: flux2-klein:4b from FLM_FLUX2_ASSETS, in-process, no catalog entry.
-    if (parsed_args.command == "image") {
-        return run_image(parsed_args);
     }
 
     // Two things decide what this binary can run, and they are independent.

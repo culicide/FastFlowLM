@@ -520,6 +520,35 @@ if(NOT FLM_USE_HRX)
     endif()
 endif()
 
+# ———————————————————————————————————————————————
+# flux2-klein NPU GEMM backend (WP3): compiles common/flux2/flux2_npu_engine.cpp
+# against the FLM_Xclbin kit host headers (bfp16_gemm, VisionAttention) and
+# XRT. Off by default; the callers are guarded by the same define.
+# ———————————————————————————————————————————————
+option(FLM_FLUX2_NPU "Build the flux2-klein NPU GEMM backend (needs flm-dev-kit + XRT)" OFF)
+if(FLM_FLUX2_NPU)
+    if(FLM_USE_HRX)
+        message(FATAL_ERROR "FLM_FLUX2_NPU requires the XRT backend (FLM_USE_HRX=OFF)")
+    endif()
+    set(FLM_FLUX2_KIT "${CMAKE_SOURCE_DIR}/../flm-dev-kit/FLM_Xclbin"
+        CACHE PATH "Where the FLM_Xclbin kit sources live")
+    target_compile_definitions(flm PUBLIC FLM_FLUX2_NPU=1)
+    target_include_directories(flm PRIVATE
+        "${FLM_FLUX2_KIT}/host_common"
+        "${FLM_FLUX2_KIT}/host_common/npu_utils"
+        "${FLM_FLUX2_KIT}/bfp16_gemm/host"
+        "${FLM_FLUX2_KIT}/VisionAttention/hostAttention_whoel_array/host")
+    target_compile_options(flm PRIVATE -fopenmp)
+    target_link_options(flm PRIVATE -fopenmp)
+    # The DiT host path (AVX-512 attention, bf16 packing) is compiled for the
+    # build host; without -march=native the AVX-512 kernels fall back to scalar
+    # and a step costs ~7x more. Same tradeoff as FLM_ENGINE_NATIVE_ARCH.
+    option(FLM_FLUX2_NATIVE "flux2 NPU host path: -march=native (host-specific)" ON)
+    if(FLM_FLUX2_NATIVE)
+        target_compile_options(flm PRIVATE -march=native)
+    endif()
+endif()
+
 if(WIN32 AND NOT VCPKG_TOOLCHAIN AND NOT FLM_WIN_DEPS_PREFIX)
     # Bare CI runner: standalone Boost by absolute path, vendored curl headers.
     target_include_directories(flm PUBLIC

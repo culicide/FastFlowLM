@@ -1,5 +1,8 @@
 // flux2_npu_engine.cpp — see flux2_npu_engine.hpp.
 // Proven patterns from tools/flux2_npu/block_npu.cpp / block2_npu.cpp (WP3.3).
+// Compiled only when the NPU backend is enabled (see FLM_FLUX2_NPU in
+// src/CMakeLists.txt); every caller is guarded by the same define.
+#ifdef FLM_FLUX2_NPU
 #include "flux2_npu_engine.hpp"
 
 #include <algorithm>
@@ -623,3 +626,4 @@ bool flux2_npu_attention(float* out, const float* q, const float* k, const float
 }
 
 }  // namespace flm::flux2
+#endif  // FLM_FLUX2_NPU
